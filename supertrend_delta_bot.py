@@ -1,6 +1,6 @@
 """Delta India EMA reversal bot for ETH, SOL, XRP, BNB, SNDKB, SOXL, and MVLL perpetuals.
 
-Signals use Delta mark-price candles and EMA(15) on the selected timeframe.
+Signals use completed Delta mark-price candles and an EMA 9/21 crossover.
 The script only evaluates completed candles. Live order placement is disabled
 unless ENABLE_LIVE_TRADING=true is set in .env.
 """
@@ -36,7 +36,8 @@ API_SECRET = os.getenv("DELTA_API_SECRET", "").strip()
 LIVE_TRADING = os.getenv("ENABLE_LIVE_TRADING", "false").strip().lower() == "true"
 SUPPORTED_TIMEFRAMES = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600}
 TIMEFRAME = os.getenv("TIMEFRAME", "1m").strip().lower()
-EMA_LENGTH = 15
+EMA_FAST_LENGTH = 9
+EMA_SLOW_LENGTH = 21
 CANDLE_LIMIT = 500
 # Check pending maker orders every 2 seconds, reprice five times, then use the
 # market fallback only after 12 seconds if any remainder is still unfilled.
@@ -162,7 +163,7 @@ def get_mark_candles(symbol: str, timeframe: str | None = None) -> pd.DataFrame:
     # Delta timestamps candle opening time in Unix seconds. Only use bars whose
     # full selected candle interval has elapsed, avoiding intrabar signals.
     frame = frame[frame["time"].astype(int) + SUPPORTED_TIMEFRAMES[timeframe] <= now].copy()
-    if len(frame) < EMA_LENGTH + 2:
+    if len(frame) < EMA_SLOW_LENGTH + 2:
         raise RuntimeError(f"Not enough completed candles for MARK:{symbol}")
     for column in ("high", "low", "close"):
         frame[column] = pd.to_numeric(frame[column], errors="raise")
@@ -170,14 +171,20 @@ def get_mark_candles(symbol: str, timeframe: str | None = None) -> pd.DataFrame:
 
 
 def add_ema(frame: pd.DataFrame) -> pd.DataFrame:
-    """Calculate EMA(15); close above it is long, close below it is short."""
+    """Calculate EMA(9/21); fast above slow is long, below is short."""
     result = frame.copy()
     close = pd.to_numeric(result["close"], errors="raise")
-    result["ema"] = close.ewm(
-        span=EMA_LENGTH, adjust=False, min_periods=EMA_LENGTH
+    result["ema_fast"] = close.ewm(
+        span=EMA_FAST_LENGTH, adjust=False, min_periods=EMA_FAST_LENGTH
     ).mean()
-    result["direction"] = close.ge(result["ema"]).map({True: 1, False: -1})
-    return result.dropna(subset=["direction", "ema"]).reset_index(drop=True)
+    result["ema_slow"] = close.ewm(
+        span=EMA_SLOW_LENGTH, adjust=False, min_periods=EMA_SLOW_LENGTH
+    ).mean()
+    result["direction"] = result["ema_fast"].gt(result["ema_slow"]).map({True: 1, False: -1})
+    # Keep the existing trailing stop behavior, using the slower EMA as its
+    # reference level. Signals still change only when completed candles update.
+    result["ema"] = result["ema_slow"]
+    return result.dropna(subset=["direction", "ema_fast", "ema_slow"]).reset_index(drop=True)
 
 
 def signed_request(method: str, path: str, params: dict[str, Any] | None = None,
@@ -799,8 +806,8 @@ def main() -> None:
                     report_status("OK", f"Recovered; monitoring {contract.symbol}")
                 if last_processed.get(contract.symbol) != candle_time:
                     last_processed[contract.symbol] = candle_time
-                    log.info("%s close=%s ema=%s -> %s", contract.symbol,
-                             latest["close"], latest["ema"],
+                    log.info("%s close=%s ema9=%s ema21=%s -> %s", contract.symbol,
+                             latest["close"], latest["ema_fast"], latest["ema_slow"],
                              "LONG (green)" if int(latest["direction"]) == 1 else "SHORT (red)")
             except Exception as exc:
                 log.exception("Problem processing %s", contract.symbol)
