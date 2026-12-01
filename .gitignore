@@ -6,5 +6,7 @@ __pycache__/
 strategy.log
 dashboard.log
 *.pid
+.strategy_exit_cooldowns.json
+.strategy_exit_cooldowns.tmp
 .venv/
 venv/

@@ -14,12 +14,14 @@ import logging
 import os
 import signal
 import sys
+import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from decimal import Decimal, ROUND_CEILING, ROUND_FLOOR
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
 
@@ -41,6 +43,8 @@ EMA_SLOW_LENGTH = 21
 RSI_LENGTH = 14
 RSI_LONG_TARGET = 75.0
 RSI_SHORT_TARGET = 25.0
+EXIT_COOLDOWN_SECONDS = 5 * 60
+EXIT_COOLDOWN_FILE = Path(__file__).with_name(".strategy_exit_cooldowns.json")
 CANDLE_LIMIT = 500
 # Check pending maker orders every 2 seconds, reprice five times, then use the
 # market fallback only after 12 seconds if any remainder is still unfilled.
@@ -49,6 +53,14 @@ MAKER_TIMEOUT_SECONDS = 12
 MAKER_REPRICE_SECONDS = (2, 4, 6, 8, 10)
 PRODUCT_TICK_SIZES: dict[str, Decimal] = {}
 STOP_REQUESTED = False
+EXIT_COOLDOWN_LOCK = threading.Lock()
+EXIT_COOLDOWNS: dict[str, dict[str, float | int]] = {}
+try:
+    loaded_cooldowns = json.loads(EXIT_COOLDOWN_FILE.read_text(encoding="utf-8"))
+    if isinstance(loaded_cooldowns, dict):
+        EXIT_COOLDOWNS = loaded_cooldowns
+except (OSError, json.JSONDecodeError):
+    pass
 ORDER_REPRICE_ATTEMPTS: dict[str, int] = {}
 ORDER_KEYS_BY_SYMBOL: dict[str, set[str]] = {}
 
@@ -67,6 +79,27 @@ TRADE_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 def log_trade_event(message: str) -> None:
     event_time = datetime.now(TRADE_TIMEZONE).strftime("%H:%M:%S")
     log.info("TRADE_EVENT|%s|%s", event_time, message)
+
+
+def save_exit_cooldowns_locked() -> None:
+    temporary_path = EXIT_COOLDOWN_FILE.with_suffix(".tmp")
+    temporary_path.write_text(json.dumps(EXIT_COOLDOWNS), encoding="utf-8")
+    temporary_path.replace(EXIT_COOLDOWN_FILE)
+
+
+def set_exit_cooldown(symbol: str, direction: int) -> None:
+    with EXIT_COOLDOWN_LOCK:
+        EXIT_COOLDOWNS[symbol] = {
+            "direction": direction,
+            "until": time.time() + EXIT_COOLDOWN_SECONDS,
+        }
+        save_exit_cooldowns_locked()
+
+
+def clear_exit_cooldown(symbol: str) -> None:
+    with EXIT_COOLDOWN_LOCK:
+        if EXIT_COOLDOWNS.pop(symbol, None) is not None:
+            save_exit_cooldowns_locked()
 
 
 @dataclass(frozen=True)
@@ -480,7 +513,8 @@ def market_fallback_for_reversal(
 
 
 def reconcile_position(
-    contract: Contract, product_id: int, direction: int, rsi: float
+    contract: Contract, product_id: int, direction: int, rsi: float,
+    rsi_long_trigger: bool, rsi_short_trigger: bool,
 ) -> None:
     """Manage EMA reversals and RSI take-profit exits for this contract."""
     desired_sign = 1 if direction == 1 else -1
@@ -503,6 +537,26 @@ def reconcile_position(
             log_trade_event(f"{instrument} {position_side} size changed to {abs(current)} lots while EMA was {trend}")
         LAST_KNOWN_POSITIONS[contract.symbol] = current
     existing_orders = get_strategy_open_orders(product_id)
+    previous_sign = 0 if previous == 0 else (1 if previous > 0 else -1)
+    has_pending_entry = any(not bool(order.get("reduce_only")) for order in existing_orders)
+    if (previous_sign != 0 and current == 0 and previous_sign == direction
+            and not has_pending_entry):
+        set_exit_cooldown(contract.symbol, direction)
+        log.info("%s exited; pausing entries until an EMA crossover or 5-minute timeout",
+                 contract.symbol)
+
+    with EXIT_COOLDOWN_LOCK:
+        cooldown = EXIT_COOLDOWNS.get(contract.symbol)
+    if current == 0 and cooldown is not None:
+        cooldown_direction = int(cooldown.get("direction", direction))
+        cooldown_until = float(cooldown.get("until", 0))
+        if direction != cooldown_direction or time.time() >= cooldown_until:
+            clear_exit_cooldown(contract.symbol)
+        else:
+            for order in existing_orders:
+                cancel_order(product_id, order)
+            return
+
     active_order_keys = {
         str(order.get("id") or order.get("client_order_id") or "")
         for order in existing_orders
@@ -560,8 +614,8 @@ def reconcile_position(
                                  if current_sign != 0
                                  and order.get("side") == target_close_side
                                  and bool(order.get("reduce_only"))), None)
-    long_target_hit = current_sign > 0 and rsi >= RSI_LONG_TARGET
-    short_target_hit = current_sign < 0 and rsi <= RSI_SHORT_TARGET
+    long_target_hit = current_sign > 0 and rsi_long_trigger
+    short_target_hit = current_sign < 0 and rsi_short_trigger
     if pending_target_close is not None or long_target_hit or short_target_hit:
         for order in existing_orders:
             if pending_target_close is None or order.get("id") != pending_target_close.get("id"):
@@ -576,16 +630,6 @@ def reconcile_position(
             log_trade_event(f"{contract.symbol.removesuffix('USD')} position closing: {reason}")
             if not LIVE_TRADING:
                 PAPER_POSITIONS[contract.symbol] = 0
-        return
-
-    # After an RSI target closes a trade, avoid reopening while the RSI remains
-    # in that target zone. Entries can resume once RSI moves back inside it.
-    if current_sign == 0 and (
-        (direction == 1 and rsi >= RSI_LONG_TARGET)
-        or (direction == -1 and rsi <= RSI_SHORT_TARGET)
-    ):
-        for order in existing_orders:
-            cancel_order(product_id, order)
         return
 
     fully_aligned = current_sign == desired_sign and abs(current) >= contract.size
@@ -693,11 +737,15 @@ def main() -> None:
             try:
                 candles = add_ema(get_mark_candles(contract.symbol))
                 latest = candles.iloc[-1]
+                previous_rsi = float(candles.iloc[-2]["rsi"])
+                current_rsi = float(latest["rsi"])
                 candle_time = int(latest["time"])
                 # Reconcile each poll so maker orders are checked on a short
                 # cadence; only emit the candle summary once per completed bar.
                 reconcile_position(contract, product_ids[contract.symbol],
-                                   int(latest["direction"]), float(latest["rsi"]))
+                                   int(latest["direction"]), current_rsi,
+                                   previous_rsi < RSI_LONG_TARGET <= current_rsi,
+                                   previous_rsi > RSI_SHORT_TARGET >= current_rsi)
                 had_error = contract.symbol in retry_delay
                 retry_delay.pop(contract.symbol, None)
                 retry_after.pop(contract.symbol, None)
