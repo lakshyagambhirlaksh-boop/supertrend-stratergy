@@ -118,7 +118,9 @@ PAGE = r'''<!doctype html>
     .wide { grid-column:1/-1; } .label { color:var(--muted); font-size:13px; } .state { font-size:20px; font-weight:700; margin-top:5px; } .on { color:var(--green); } .off { color:var(--muted); } .error { color:var(--red); }
     .positions-card { padding:14px 18px; } .positions-card .open-trade-card { margin-top:10px; padding:14px 16px; border:1px solid var(--line); border-radius:12px; background:#fff9fc; }
     .open-trade-head { display:flex; align-items:center; justify-content:space-between; gap:12px; } .open-trade-title { font-size:18px; font-weight:750; }
-    .open-trade-details { margin-top:7px; color:var(--muted); font-size:15px; } .close-trade { background:#c62848; border-color:#c62848; color:#fff; padding:8px 14px; font-size:15px; }
+    .open-trade-details { margin-top:7px; color:var(--muted); font-size:15px; } .close-trade { color:#fff; padding:8px 14px; font-size:15px; }
+    .close-trade.close-long { background:#c62848; border-color:#c62848; } .close-trade.close-long:hover { background:#a51f3b; }
+    .close-trade.close-short { background:#075d40; border-color:#075d40; } .close-trade.close-short:hover { background:#064b34; }
     .position-main { display:flex; flex-direction:column; gap:2px; } .risk-detail { color:var(--muted); font-size:14px; }
     .connection-card { grid-column:1/-1; } .connection-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; margin-top:12px; }
     .connection-value { font-weight:750; font-size:18px; margin-top:4px; overflow-wrap:anywhere; }
@@ -240,7 +242,8 @@ async function refresh() {
       const pnlText = formatPnl(p.unrealized_pnl);
       const currentPriceText = p.mark_price == null ? 'Unavailable' : `${formatPrice(p.mark_price)} USD`;
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade" onclick="closeTrade('${p.symbol}')">Close trade</button></div><div class="open-trade-details">Running price (mark): ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Trailing SL: ${stopText}</div>${pendingText}</div>`;
+      const closeColor = p.size > 0 ? 'close-long' : 'close-short';
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade ${closeColor}" onclick="closeTrade('${p.symbol}')">Close trade</button></div><div class="open-trade-details">Running price (mark): ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Trailing SL: ${stopText}</div>${pendingText}</div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
