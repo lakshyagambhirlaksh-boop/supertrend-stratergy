@@ -131,6 +131,7 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
     if not bot.API_KEY or not bot.API_SECRET:
         return rows, "Add Delta API credentials to Streamlit app secrets.", None, False
     try:
+        timeframe = str(st.session_state.get("timeframe_select", os.getenv("TIMEFRAME", "1m"))).lower()
         products = {symbol: bot.get_product_id(symbol) for symbol in POSITIONS_SYMBOLS}
         margined: dict[str, dict[str, Any]] = {}
         try:
@@ -158,12 +159,15 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
                               for o in orders
                               if o.get("stop_order_type") == "stop_loss_order"
                               or o.get("bracket_stop_loss_price")), None)
+            ema_frame = bot.add_ema(bot.get_mark_candles(symbol, timeframe))
+            ema60_level = float(ema_frame.iloc[-1]["ema_stop"])
             rows.append({
                 "symbol": symbol,
                 "position": position,
                 "mark": ticker.get("mark_price"),
                 "pnl": margined.get(symbol, {}).get("unrealized_pnl"),
                 "stop": stop_loss,
+                "ema60": ema60_level,
                 "pending": pending,
             })
     except Exception as exc:
@@ -259,7 +263,7 @@ def run() -> None:
             state_color = "#008b69" if running else "#986078"
             st.markdown(f"<h3 style='margin-top:0;color:{state_color}'>{'RUNNING' if running else 'STOPPED'}</h3>", unsafe_allow_html=True)
             st.caption("Live order placement is enabled when you start the strategy.")
-            timeframe = st.selectbox("Timeframe", TIMEFRAMES, index=0)
+            timeframe = st.selectbox("Timeframe", TIMEFRAMES, index=0, key="timeframe_select")
             if "selected_trade_symbols" not in st.session_state:
                 configured = [s.strip().upper() for s in os.getenv("TRADE_SYMBOLS", ",".join(TRADE_SYMBOLS)).split(",")]
                 st.session_state.selected_trade_symbols = [s for s in TRADE_SYMBOLS if s in configured]
@@ -315,7 +319,9 @@ def run() -> None:
                 cols[1].markdown("LONG" if row["position"] > 0 else "SHORT" if row["position"] < 0 else "FLAT")
                 cols[2].caption(f"Mark price: {float(row['mark']):.2f}" if row["mark"] is not None else "Mark price: N/A")
                 pnl_text = str(row["pnl"]) if row["pnl"] is not None else "N/A"
-                cols[3].caption(f"Running P&L: {pnl_text} | EMA 60 SL: {row['stop'] or 'Not set'}")
+                ema60_text = f"{float(row['ema60']):.2f}" if row.get("ema60") is not None else "N/A"
+                delta_stop_text = row["stop"] or "Not set"
+                cols[3].caption(f"Running P&L: {pnl_text} | EMA 60: {ema60_text} | Delta SL: {delta_stop_text}")
                 cols[4].markdown(f"**{abs(row['position'])} lots**")
                 pending = row["pending"]
                 if pending:

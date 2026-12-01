@@ -29,6 +29,8 @@ from supertrend_delta_bot import (  # noqa: E402
     API_BASE,
     LIVE_TRADING,
     SUPPORTED_TIMEFRAMES,
+    add_ema,
+    get_mark_candles,
     get_position,
     get_product_id,
     signed_request,
@@ -72,6 +74,8 @@ ip_cache: dict[str, Any] = {"address": None, "checked_at": 0.0, "error": None}
 ip_lock = threading.Lock()
 product_id_cache: dict[str, int] = {}
 product_id_cache_lock = threading.Lock()
+ema60_cache_lock = threading.Lock()
+ema60_cache: dict[tuple[str, str], tuple[int, float]] = {}
 status_snapshot_lock = threading.Lock()
 status_snapshot: dict[str, Any] | None = None
 trade_activity_lock = threading.Lock()
@@ -94,6 +98,22 @@ def get_dashboard_product_ids(symbols: tuple[str, ...]) -> dict[str, int]:
             product_id_cache.update(resolved)
     with product_id_cache_lock:
         return {symbol: product_id_cache[symbol] for symbol in symbols}
+
+
+def get_ema60_reference(symbol: str, timeframe: str) -> float:
+    """Return the latest completed EMA 60 on the selected timeframe."""
+    seconds = SUPPORTED_TIMEFRAMES[timeframe]
+    bar = int(time.time()) // seconds
+    key = (symbol, timeframe)
+    with ema60_cache_lock:
+        cached = ema60_cache.get(key)
+        if cached and cached[0] == bar:
+            return cached[1]
+    candles = add_ema(get_mark_candles(symbol, timeframe))
+    value = float(candles.iloc[-1]["ema_stop"])
+    with ema60_cache_lock:
+        ema60_cache[key] = (bar, value)
+    return value
 
 
 PAGE = r'''<!doctype html>
@@ -229,8 +249,9 @@ async function refresh() {
       const pending = p.pending_order;
       const pendingText = pending ? `<small class="pending-order">ORDER PENDING · ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
       const pnlText = p.size ? formatPnl(p.unrealized_pnl) : 'N/A';
+      const ema60Level = p.ema60_level == null ? 'unavailable' : `${formatPrice(p.ema60_level)} USD`;
       const exchangeStop = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
-      return `<div class="trade-row"><span class="position-main"><b>${p.symbol}</b><small class="market-price">Mark price: ${p.mark_price ? formatPrice(p.mark_price) + ' USD' : 'unavailable'}</small><small class="risk-detail">Running P&amp;L: ${pnlText} | EMA 60 SL: ${exchangeStop}</small>${pendingText}</span><span class="chip ${p.size > 0 ? 'long' : p.size < 0 ? 'short' : 'flat'}">${p.size > 0 ? 'LONG' : p.size < 0 ? 'SHORT' : 'FLAT'} · ${Math.abs(p.size)} lots</span></div>`;
+      return `<div class="trade-row"><span class="position-main"><b>${p.symbol}</b><small class="market-price">Mark price: ${p.mark_price ? formatPrice(p.mark_price) + ' USD' : 'unavailable'}</small><small class="risk-detail">Running P&amp;L: ${pnlText} | EMA 60: ${ema60Level} | Delta SL order: ${exchangeStop}</small>${pendingText}</span><span class="chip ${p.size > 0 ? 'long' : p.size < 0 ? 'short' : 'flat'}">${p.size > 0 ? 'LONG' : p.size < 0 ? 'SHORT' : 'FLAT'} · ${Math.abs(p.size)} lots</span></div>`;
     }).join('');
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
     $('apiConnection').className = `connection-value ${d.positions_error ? 'error' : 'on'}`;
@@ -782,6 +803,7 @@ def build_status_snapshot() -> dict[str, Any]:
     positions_error = None
     trade_activity: list[dict[str, Any]] = []
     trade_activity_error = None
+    strategy_timeframe = active_timeframe if running and active_timeframe else selected_timeframe
     if API_KEY and API_SECRET:
         try:
             symbols = ("ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
@@ -797,6 +819,10 @@ def build_status_snapshot() -> dict[str, Any]:
             def read_symbol(symbol: str) -> dict[str, Any]:
                 product_id = product_ids[symbol]
                 position_size = get_position(product_id)
+                try:
+                    ema60_level = get_ema60_reference(symbol, strategy_timeframe)
+                except Exception:
+                    ema60_level = None
                 try:
                     mark_price = get_mark_price(symbol)
                 except Exception:
@@ -826,6 +852,7 @@ def build_status_snapshot() -> dict[str, Any]:
                 return {"symbol": symbol, "size": position_size,
                         "mark_price": mark_price, "pending_order": pending_order,
                         "unrealized_pnl": margin_position.get("unrealized_pnl"),
+                        "ema60_level": ema60_level,
                         "stop_loss": stop_loss,
                         }
 
