@@ -339,7 +339,7 @@ def run() -> None:
                     pnl_text = str(row["pnl"]) if row["pnl"] is not None else "N/A"
                     mark_price_text = f"{float(row['mark_price']):.2f} USD" if row.get("mark_price") is not None else "Unavailable"
                     delta_stop_text = f"{float(row['stop']):.2f}" if row["stop"] else "Not set"
-                    st.markdown(f"<div class='open-trade-detail'>Current mark price: {mark_price_text}<br>Running P&amp;L: {pnl_text}<br>Trailing SL: {delta_stop_text}</div>", unsafe_allow_html=True)
+                    st.markdown(f"<div class='open-trade-detail'>Running price (mark): {mark_price_text}<br>Running P&amp;L: {pnl_text}<br>Trailing SL: {delta_stop_text}</div>", unsafe_allow_html=True)
                     pending = row["pending"]
                     if pending:
                         st.caption(f"Pending: {pending.get('side', '').upper()} | {pending.get('unfilled_size', pending.get('size', 0))} lots | limit {pending.get('limit_price', 'N/A')}")
