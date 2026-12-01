@@ -28,7 +28,7 @@ python .\dashboard.py
 
 Open `http://127.0.0.1:8765`. The dashboard is bound to localhost by default. For VPS access, use an SSH tunnel rather than exposing the unauthenticated control page publicly.
 
-The bot does not place or trail a protective stop. After a position closes, it follows the current EMA 9/21 signal without a stop-triggered candle delay.
+The bot places a separate reduce-only stop-market order at EMA 60 while a position is open. It updates the stop to EMA 60 from each newly completed candle on the selected timeframe. After a target or stop exit, that segment waits for an EMA crossover or five minutes, whichever comes first, before entering again.
 
 The dashboard saves timeframe, segment selection, and shared lot size into `.env`. It retries temporary bot errors, but trading pauses while the exchange or API is unavailable.
 

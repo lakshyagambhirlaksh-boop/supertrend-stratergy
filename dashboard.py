@@ -132,7 +132,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta EMA 9/21 Strategy</h1><p class="sub">ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · EMA 9/21 crossover · RSI(14) targets 75/25</p></div>
+    <div><h1>Delta EMA 9/21 Strategy</h1><p class="sub">ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · EMA 9/21 crossover · EMA 60 stop · RSI(14) targets 75/25</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checking…</div></div>
   </div>
   <div class="grid">
@@ -230,7 +230,7 @@ async function refresh() {
       const pendingText = pending ? `<small class="pending-order">ORDER PENDING · ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
       const pnlText = p.size ? formatPnl(p.unrealized_pnl) : 'N/A';
       const exchangeStop = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
-      return `<div class="trade-row"><span class="position-main"><b>${p.symbol}</b><small class="market-price">Mark price: ${p.mark_price ? formatPrice(p.mark_price) + ' USD' : 'unavailable'}</small><small class="risk-detail">Running P&amp;L: ${pnlText} | Exchange SL: ${exchangeStop}</small>${pendingText}</span><span class="chip ${p.size > 0 ? 'long' : p.size < 0 ? 'short' : 'flat'}">${p.size > 0 ? 'LONG' : p.size < 0 ? 'SHORT' : 'FLAT'} · ${Math.abs(p.size)} lots</span></div>`;
+      return `<div class="trade-row"><span class="position-main"><b>${p.symbol}</b><small class="market-price">Mark price: ${p.mark_price ? formatPrice(p.mark_price) + ' USD' : 'unavailable'}</small><small class="risk-detail">Running P&amp;L: ${pnlText} | EMA 60 SL: ${exchangeStop}</small>${pendingText}</span><span class="chip ${p.size > 0 ? 'long' : p.size < 0 ? 'short' : 'flat'}">${p.size > 0 ? 'LONG' : p.size < 0 ? 'SHORT' : 'FLAT'} · ${Math.abs(p.size)} lots</span></div>`;
     }).join('');
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
     $('apiConnection').className = `connection-value ${d.positions_error ? 'error' : 'on'}`;

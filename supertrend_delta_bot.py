@@ -40,6 +40,7 @@ SUPPORTED_TIMEFRAMES = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800,
 TIMEFRAME = os.getenv("TIMEFRAME", "1m").strip().lower()
 EMA_FAST_LENGTH = 9
 EMA_SLOW_LENGTH = 21
+EMA_STOP_LENGTH = 60
 RSI_LENGTH = 14
 RSI_LONG_TARGET = 75.0
 RSI_SHORT_TARGET = 25.0
@@ -194,7 +195,7 @@ def get_mark_candles(symbol: str, timeframe: str | None = None) -> pd.DataFrame:
     # Delta timestamps candle opening time in Unix seconds. Only use bars whose
     # full selected candle interval has elapsed, avoiding intrabar signals.
     frame = frame[frame["time"].astype(int) + SUPPORTED_TIMEFRAMES[timeframe] <= now].copy()
-    if len(frame) < max(EMA_SLOW_LENGTH, RSI_LENGTH) + 2:
+    if len(frame) < max(EMA_STOP_LENGTH, RSI_LENGTH) + 2:
         raise RuntimeError(f"Not enough completed candles for MARK:{symbol}")
     for column in ("high", "low", "close"):
         frame[column] = pd.to_numeric(frame[column], errors="raise")
@@ -211,6 +212,9 @@ def add_ema(frame: pd.DataFrame) -> pd.DataFrame:
     result["ema_slow"] = close.ewm(
         span=EMA_SLOW_LENGTH, adjust=False, min_periods=EMA_SLOW_LENGTH
     ).mean()
+    result["ema_stop"] = close.ewm(
+        span=EMA_STOP_LENGTH, adjust=False, min_periods=EMA_STOP_LENGTH
+    ).mean()
     result["direction"] = result["ema_fast"].gt(result["ema_slow"]).map({True: 1, False: -1})
     change = close.diff()
     average_gain = change.clip(lower=0).ewm(
@@ -223,7 +227,7 @@ def add_ema(frame: pd.DataFrame) -> pd.DataFrame:
     result["rsi"] = 100 - 100 / (1 + relative_strength)
     result.loc[(average_loss == 0) & (average_gain > 0), "rsi"] = 100
     result.loc[(average_loss == 0) & (average_gain == 0), "rsi"] = 50
-    return result.dropna(subset=["direction", "ema_fast", "ema_slow", "rsi"]).reset_index(drop=True)
+    return result.dropna(subset=["direction", "ema_fast", "ema_slow", "ema_stop", "rsi"]).reset_index(drop=True)
 
 
 def signed_request(method: str, path: str, params: dict[str, Any] | None = None,
@@ -297,6 +301,85 @@ def cancel_order(product_id: int, order: dict[str, Any]) -> None:
         return
     signed_request("DELETE", "/v2/orders", body_obj={"id": order["id"], "product_id": product_id})
     log.info("Cancelled strategy order %s for %s", order.get("id"), order.get("product_symbol"))
+
+
+def get_strategy_open_stops(product_id: int) -> list[dict[str, Any]]:
+    if not LIVE_TRADING:
+        return []
+    data = signed_request("GET", "/v2/orders", {"product_ids": product_id, "states": "open,pending"})
+    return [order for order in data.get("result", [])
+            if str(order.get("client_order_id", "")).startswith("stsl-")
+            and order.get("stop_order_type") == "stop_loss_order"]
+
+
+def ema60_stop_price(symbol: str, position: int, ema60: float) -> str:
+    """Round EMA 60 to a valid tick for a reduce-only stop-market order."""
+    tick = get_product_tick_size(symbol)
+    ticks = Decimal(str(ema60)) / tick
+    rounding = ROUND_FLOOR if position > 0 else ROUND_CEILING
+    return format(ticks.to_integral_value(rounding=rounding) * tick, "f")
+
+
+def place_ema60_stop(contract: Contract, product_id: int, position: int, price: str) -> None:
+    side = "sell" if position > 0 else "buy"
+    payload = {
+        "product_id": product_id,
+        "size": abs(position),
+        "side": side,
+        "order_type": "market_order",
+        "stop_order_type": "stop_loss_order",
+        "stop_price": price,
+        "stop_trigger_method": "mark_price",
+        "reduce_only": True,
+        "time_in_force": "gtc",
+        "client_order_id": f"stsl-{contract.symbol}-{int(time.time())}-{uuid.uuid4().hex[:5]}",
+    }
+    data = signed_request("POST", "/v2/orders", body_obj=payload)
+    result = data.get("result", data)
+    log.warning("Placed reduce-only EMA60 stop id=%s %s %s lots=%d at %s",
+                result.get("id"), contract.symbol, side, abs(position), price)
+
+
+def sync_ema60_stop(contract: Contract, product_id: int, position: int,
+                    direction: int, ema60: float) -> None:
+    """Keep one protective stop at the current EMA 60 while a position is open."""
+    if not LIVE_TRADING:
+        return
+    stops = get_strategy_open_stops(product_id)
+    if position == 0:
+        for order in stops:
+            cancel_order(product_id, order)
+        return
+
+    expected_side = "sell" if position > 0 else "buy"
+    matching = [order for order in stops
+                if order.get("side") == expected_side and bool(order.get("reduce_only"))]
+    keep = matching[0] if matching else None
+    for order in stops:
+        if keep is None or order.get("id") != keep.get("id"):
+            cancel_order(product_id, order)
+
+    # During an EMA 9/21 reversal, keep the existing stop until the old position
+    # closes; do not move it to a level on the wrong side of the current market.
+    if direction != (1 if position > 0 else -1):
+        return
+
+    desired_price = ema60_stop_price(contract.symbol, position, ema60)
+    if keep is None:
+        place_ema60_stop(contract, product_id, position, desired_price)
+        return
+
+    current_price = str(keep.get("stop_price", ""))
+    current_size = int(keep.get("size", keep.get("unfilled_size", 0)) or 0)
+    if current_price != desired_price or current_size != abs(position):
+        signed_request("PUT", "/v2/orders", body_obj={
+            "id": keep["id"],
+            "product_id": product_id,
+            "size": abs(position),
+            "stop_price": desired_price,
+        })
+        log.info("Updated EMA60 stop for %s to %s (%d lots)",
+                 contract.symbol, desired_price, abs(position))
 
 
 def reprice_post_only_order(product_id: int, symbol: str, order: dict[str, Any]) -> None:
@@ -514,11 +597,12 @@ def market_fallback_for_reversal(
 
 def reconcile_position(
     contract: Contract, product_id: int, direction: int, rsi: float,
-    rsi_long_trigger: bool, rsi_short_trigger: bool,
+    ema60: float, rsi_long_trigger: bool, rsi_short_trigger: bool,
 ) -> None:
     """Manage EMA reversals and RSI take-profit exits for this contract."""
     desired_sign = 1 if direction == 1 else -1
     current = get_position(product_id) if LIVE_TRADING else PAPER_POSITIONS.get(contract.symbol, 0)
+    sync_ema60_stop(contract, product_id, current, direction, ema60)
     previous = LAST_KNOWN_POSITIONS.setdefault(contract.symbol, current)
     if current != previous:
         instrument = contract.symbol.removesuffix("USD")
@@ -744,6 +828,7 @@ def main() -> None:
                 # cadence; only emit the candle summary once per completed bar.
                 reconcile_position(contract, product_ids[contract.symbol],
                                    int(latest["direction"]), current_rsi,
+                                   float(latest["ema_stop"]),
                                    previous_rsi < RSI_LONG_TARGET <= current_rsi,
                                    previous_rsi > RSI_SHORT_TARGET >= current_rsi)
                 had_error = contract.symbol in retry_delay
@@ -753,8 +838,8 @@ def main() -> None:
                     report_status("OK", f"Recovered; monitoring {contract.symbol}")
                 if last_processed.get(contract.symbol) != candle_time:
                     last_processed[contract.symbol] = candle_time
-                    log.info("%s close=%s ema9=%s ema21=%s rsi14=%s -> %s", contract.symbol,
-                             latest["close"], latest["ema_fast"], latest["ema_slow"], latest["rsi"],
+                    log.info("%s close=%s ema9=%s ema21=%s ema60=%s rsi14=%s -> %s", contract.symbol,
+                             latest["close"], latest["ema_fast"], latest["ema_slow"], latest["ema_stop"], latest["rsi"],
                              "LONG (green)" if int(latest["direction"]) == 1 else "SHORT (red)")
             except Exception as exc:
                 log.exception("Problem processing %s", contract.symbol)

@@ -227,7 +227,7 @@ def run() -> None:
     title_col, api_col = st.columns([4, 1])
     with title_col:
         st.title("Delta EMA 9/21 Strategy")
-        st.caption("ETHUSD / SOLUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | EMA 9/21 crossover | RSI(14) targets 75/25 | Delta mark-price candles")
+        st.caption("ETHUSD / SOLUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | EMA 9/21 crossover | EMA 60 stop | RSI(14) targets 75/25 | Delta mark-price candles")
     with api_col:
         if api_authenticated:
             label, color = "CONNECTED", "#008b69"
@@ -315,7 +315,7 @@ def run() -> None:
                 cols[1].markdown("LONG" if row["position"] > 0 else "SHORT" if row["position"] < 0 else "FLAT")
                 cols[2].caption(f"Mark price: {float(row['mark']):.2f}" if row["mark"] is not None else "Mark price: N/A")
                 pnl_text = str(row["pnl"]) if row["pnl"] is not None else "N/A"
-                cols[3].caption(f"Running P&L: {pnl_text} | SL: {row['stop'] or 'Not set'}")
+                cols[3].caption(f"Running P&L: {pnl_text} | EMA 60 SL: {row['stop'] or 'Not set'}")
                 cols[4].markdown(f"**{abs(row['position'])} lots**")
                 pending = row["pending"]
                 if pending:
