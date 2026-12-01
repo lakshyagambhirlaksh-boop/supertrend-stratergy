@@ -8,6 +8,7 @@ import re
 import signal
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -25,6 +26,26 @@ TIMEFRAMES = ("1m", "3m", "5m", "15m", "30m", "1h")
 TRADE_SYMBOLS = ("ETHUSD", "SOLUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
 POSITIONS_SYMBOLS = TRADE_SYMBOLS
 SECRETS_CONFIG_ERROR: str | None = None
+_manual_close_reprice_lock = threading.Lock()
+_manual_close_reprice_attempts: dict[str, int] = {}
+
+
+def _manage_manual_close_reprice(product_id: int, symbol: str, order: dict[str, Any]) -> int:
+    """Reprice maker closes every two seconds, up to ten times; never market them."""
+    order_id = str(order.get("id") or order.get("client_order_id") or "")
+    age = bot.order_age_seconds(order)
+    if not order_id or age is None:
+        return 0
+    due_attempts = min(10, int(age // 2))
+    with _manual_close_reprice_lock:
+        completed = _manual_close_reprice_attempts.get(order_id, 0)
+        if due_attempts > completed:
+            try:
+                bot.reprice_post_only_order(product_id, symbol, order)
+            except Exception as exc:
+                st.warning(f"Maker close repricing failed for {symbol}: {exc}")
+            _manual_close_reprice_attempts[order_id] = due_attempts
+        return _manual_close_reprice_attempts.get(order_id, 0)
 
 
 def _load_secrets_into_environment() -> None:
@@ -156,6 +177,8 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
             if position == 0 and manual_close is not None:
                 bot.cancel_order(product_id, manual_close)
                 manual_close = None
+            elif manual_close is not None:
+                manual_close["reprice_attempts"] = _manage_manual_close_reprice(product_id, symbol, manual_close)
             stop_loss = next((o.get("bracket_stop_loss_price") or o.get("stop_price")
                               for o in orders
                               if o.get("stop_order_type") == "stop_loss_order"
@@ -366,7 +389,7 @@ def run() -> None:
                         if manual_close:
                             st.warning("Cancel the pending reduce-only maker close order?")
                         else:
-                            st.warning("This submits a reduce-only post-only maker close. It may remain pending and will not switch to market.")
+                            st.warning("This submits a reduce-only post-only maker close. It is repriced every 2 seconds up to 10 times, then stays pending as a maker order; it will not switch to market.")
                         confirm_col, cancel_col = st.columns(2)
                         confirm_label = "Confirm cancel" if manual_close else "Confirm maker close"
                         if confirm_col.button(confirm_label, key=f"confirm_close_{symbol}", type="primary"):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import re
 import signal
 import logging
@@ -34,7 +35,9 @@ from supertrend_delta_bot import (  # noqa: E402
     get_product_id,
     get_mark_price,
     get_strategy_open_orders,
+    order_age_seconds,
     place_post_only_limit_order,
+    reprice_post_only_order,
     signed_request,
 )
 
@@ -85,6 +88,49 @@ TRADE_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 inr_balance_lock = threading.Lock()
 inr_balance_cache: dict[str, Any] = {"checked_at": 0.0, "value": None, "error": None}
 INR_BALANCE_CACHE_SECONDS = 10
+MANUAL_CLOSE_REPRICE_SECONDS = 2
+MANUAL_CLOSE_REPRICE_LIMIT = 10
+manual_close_reprice_lock = threading.Lock()
+manual_close_reprice_state_path = ROOT / ".manual_close_reprice_state.json"
+
+
+def load_manual_close_reprice_state() -> dict[str, int]:
+    try:
+        saved = json.loads(manual_close_reprice_state_path.read_text(encoding="utf-8"))
+        return {str(key): max(0, int(value)) for key, value in saved.items()}
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return {}
+
+
+manual_close_reprice_attempts = load_manual_close_reprice_state()
+
+
+def manage_manual_close_reprice(product_id: int, symbol: str, order: dict[str, Any]) -> int:
+    """Reprice a manual maker close every two seconds, at most ten times."""
+    order_id = str(order.get("id") or order.get("client_order_id") or "")
+    age = order_age_seconds(order)
+    if not order_id or age is None:
+        return 0
+    due_attempts = min(MANUAL_CLOSE_REPRICE_LIMIT, int(age // MANUAL_CLOSE_REPRICE_SECONDS))
+    with manual_close_reprice_lock:
+        completed = manual_close_reprice_attempts.get(order_id, 0)
+        if due_attempts > completed:
+            # One dashboard poll can catch up by more than one slot after a slow
+            # API response, while still enforcing the ten-attempt maximum.
+            try:
+                reprice_post_only_order(product_id, symbol, order)
+            except Exception as exc:
+                log.warning("Could not reprice manual maker close %s for %s: %s", order_id, symbol, exc)
+            manual_close_reprice_attempts[order_id] = due_attempts
+            # Keep this state across dashboard restarts so the ten attempts
+            # cannot silently reset while an order remains open.
+            try:
+                temporary = manual_close_reprice_state_path.with_suffix(".tmp")
+                temporary.write_text(json.dumps(manual_close_reprice_attempts), encoding="utf-8")
+                temporary.replace(manual_close_reprice_state_path)
+            except OSError as exc:
+                log.warning("Could not save manual close retry state: %s", exc)
+        return manual_close_reprice_attempts.get(order_id, 0)
 
 
 def get_dashboard_product_ids(symbols: tuple[str, ...]) -> dict[str, int]:
@@ -239,7 +285,7 @@ async function refresh() {
       const pending = p.pending_order;
       const pendingText = pending ? `<small class="pending-order">ORDER PENDING · ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
       const manualClose = p.manual_close_order;
-      const manualCloseText = manualClose ? `<small class="pending-order">MAKER CLOSE PENDING · ${formatPrice(manualClose.limit_price)} USD</small>` : '';
+      const manualCloseText = manualClose ? `<small class="pending-order">MAKER CLOSE · REPRICE ${manualClose.reprice_attempts}/10 · ${formatPrice(manualClose.limit_price)} USD</small>` : '';
       const pnlText = formatPnl(p.unrealized_pnl);
       const currentPriceText = p.mark_price == null ? 'Unavailable' : `${formatPrice(p.mark_price)} USD`;
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
@@ -388,7 +434,7 @@ async function stopBot() {
 async function closeTrade(symbol, hasMakerClose) {
   const prompt = hasMakerClose
     ? `Cancel the pending ${symbol} maker close order?`
-    : `Place a reduce-only post-only maker limit close for ${symbol}? It may remain pending until filled; it will not switch to market.`;
+    : `Place a reduce-only post-only maker limit close for ${symbol}? It will be checked and repriced every 2 seconds up to 10 times, and will remain a maker order without switching to market.`;
   if (!confirm(prompt)) return;
   try {
     const r = await fetch('/api/close-position', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol})});
@@ -842,10 +888,12 @@ def build_status_snapshot() -> dict[str, Any]:
                             if position_size == 0:
                                 cancel_order(product_id, active_order)
                             else:
+                                reprice_attempts = manage_manual_close_reprice(product_id, symbol, active_order)
                                 manual_close_order = {
                                     "side": str(active_order.get("side", "")),
                                     "remaining_lots": int(active_order.get("unfilled_size", active_order.get("size", 0))),
                                     "limit_price": str(active_order.get("limit_price", "0")),
+                                    "reprice_attempts": reprice_attempts,
                                 }
                         bracket_sl = active_order.get("bracket_stop_loss_price")
                         stop_price = active_order.get("stop_price") if active_order.get("stop_order_type") == "stop_loss_order" else None
