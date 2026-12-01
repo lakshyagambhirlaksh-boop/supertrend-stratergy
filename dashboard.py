@@ -1,4 +1,4 @@
-"""Local web dashboard for starting/stopping the Delta SuperTrend bot."""
+"""Local web dashboard for starting/stopping the Delta EMA bot."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ from supertrend_delta_bot import (  # noqa: E402
     API_BASE,
     LIVE_TRADING,
     SUPPORTED_TIMEFRAMES,
-    add_supertrend,
+    add_ema,
     get_mark_candles,
     get_position,
     get_product_id,
@@ -72,8 +72,8 @@ selected_sizes = {
 last_error: str | None = None
 ip_cache: dict[str, Any] = {"address": None, "checked_at": 0.0, "error": None}
 ip_lock = threading.Lock()
-supertrend_cache_lock = threading.Lock()
-supertrend_cache: dict[tuple[str, str], tuple[int, float, int]] = {}
+ema_cache_lock = threading.Lock()
+ema_cache: dict[tuple[str, str], tuple[int, float, int]] = {}
 product_id_cache: dict[str, int] = {}
 product_id_cache_lock = threading.Lock()
 status_snapshot_lock = threading.Lock()
@@ -100,21 +100,21 @@ def get_dashboard_product_ids(symbols: tuple[str, ...]) -> dict[str, int]:
         return {symbol: product_id_cache[symbol] for symbol in symbols}
 
 
-def get_supertrend_reference(symbol: str, timeframe: str) -> tuple[float, int]:
-    """Return the latest completed SuperTrend level, cached for the current bar."""
+def get_ema_reference(symbol: str, timeframe: str) -> tuple[float, int]:
+    """Return the latest completed EMA level and signal, cached for this bar."""
     seconds = SUPPORTED_TIMEFRAMES[timeframe]
     bar = int(time.time()) // seconds
     key = (symbol, timeframe)
-    with supertrend_cache_lock:
-        cached = supertrend_cache.get(key)
+    with ema_cache_lock:
+        cached = ema_cache.get(key)
         if cached and cached[0] == bar:
             return cached[1], cached[2]
-    frame = add_supertrend(get_mark_candles(symbol, timeframe))
+    frame = add_ema(get_mark_candles(symbol, timeframe))
     latest = frame.iloc[-1]
-    value = float(latest["supertrend"])
+    value = float(latest["ema"])
     direction = int(latest["direction"])
-    with supertrend_cache_lock:
-        supertrend_cache[key] = (bar, value, direction)
+    with ema_cache_lock:
+        ema_cache[key] = (bar, value, direction)
     return value, direction
 
 
@@ -123,7 +123,7 @@ PAGE = r'''<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Delta SuperTrend</title>
+  <title>Delta EMA</title>
   <style>
     :root { color-scheme: light; --bg:#f7c8df; --panel:#fff4f9; --line:#e7a9c7; --muted:#79556a; --text:#321d2b; --green:#08784f; --red:#c62848; --blue:#315fba; }
     * { box-sizing:border-box; } body { margin:0; font:15px/1.5 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--text); }
@@ -154,7 +154,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta SuperTrend</h1><p class="sub">ETH, SOL, XRP, BNB, SNDKB, SOXL and MVLL perpetuals · SuperTrend 15, factor 3 · mark-price candles</p></div>
+    <div><h1>Delta EMA</h1><p class="sub">ETH, SOL, XRP, BNB, SNDKB, SOXL and MVLL perpetuals · EMA 15 · mark-price candles</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checking…</div></div>
   </div>
   <div class="grid">
@@ -244,9 +244,9 @@ async function refresh() {
       const pending = p.pending_order;
       const pendingText = pending ? `<small class="pending-order">ORDER PENDING · ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
       const pnlText = p.size ? formatPnl(p.unrealized_pnl) : 'N/A';
-      const supertrendStop = p.size ? `${formatPrice(p.supertrend_sl)} USD (${p.supertrend_direction === 1 ? 'green' : 'red'})` : 'Not active (flat)';
+      const emaStop = p.size ? `${formatPrice(p.ema_sl)} USD (${p.ema_direction === 1 ? 'green' : 'red'})` : 'Not active (flat)';
       const exchangeStop = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
-      return `<div class="trade-row"><span class="position-main"><b>${p.symbol}</b><small class="market-price">Mark price: ${p.mark_price ? formatPrice(p.mark_price) + ' USD' : 'unavailable'}</small><small class="risk-detail">Running P&amp;L: ${pnlText} | SL (SuperTrend): ${supertrendStop} | Exchange SL: ${exchangeStop}</small>${pendingText}</span><span class="chip ${p.size > 0 ? 'long' : p.size < 0 ? 'short' : 'flat'}">${p.size > 0 ? 'LONG' : p.size < 0 ? 'SHORT' : 'FLAT'} · ${Math.abs(p.size)} lots</span></div>`;
+      return `<div class="trade-row"><span class="position-main"><b>${p.symbol}</b><small class="market-price">Mark price: ${p.mark_price ? formatPrice(p.mark_price) + ' USD' : 'unavailable'}</small><small class="risk-detail">Running P&amp;L: ${pnlText} | SL (EMA): ${emaStop} | Exchange SL: ${exchangeStop}</small>${pendingText}</span><span class="chip ${p.size > 0 ? 'long' : p.size < 0 ? 'short' : 'flat'}">${p.size > 0 ? 'LONG' : p.size < 0 ? 'SHORT' : 'FLAT'} · ${Math.abs(p.size)} lots</span></div>`;
     }).join('');
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
     $('apiConnection').className = `connection-value ${d.positions_error ? 'error' : 'on'}`;
@@ -784,13 +784,13 @@ def build_status_snapshot() -> dict[str, Any]:
             def read_symbol(symbol: str) -> dict[str, Any]:
                 product_id = product_ids[symbol]
                 position_size = get_position(product_id)
-                supertrend_sl = None
-                supertrend_direction = None
+                ema_sl = None
+                ema_direction = None
                 if position_size:
                     try:
-                        supertrend_sl, supertrend_direction = get_supertrend_reference(symbol, strategy_timeframe)
+                        ema_sl, ema_direction = get_ema_reference(symbol, strategy_timeframe)
                     except Exception:
-                        log.exception("Could not read SuperTrend stop reference for %s", symbol)
+                        log.exception("Could not read EMA stop reference for %s", symbol)
                 try:
                     mark_price = get_mark_price(symbol)
                 except Exception:
@@ -821,8 +821,8 @@ def build_status_snapshot() -> dict[str, Any]:
                         "mark_price": mark_price, "pending_order": pending_order,
                         "unrealized_pnl": margin_position.get("unrealized_pnl"),
                         "stop_loss": stop_loss,
-                        "supertrend_sl": supertrend_sl,
-                        "supertrend_direction": supertrend_direction}
+                        "ema_sl": ema_sl,
+                        "ema_direction": ema_direction}
 
             # These independent reads were sequential, so a slow Delta response
             # for one segment delayed the entire dashboard refresh/start display.

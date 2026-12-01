@@ -1,10 +1,10 @@
-# Delta SuperTrend futures bot
+# Delta EMA futures bot
 
-This bot trades Delta India perpetual futures using **SuperTrend (length 15, factor 3)** on completed mark-price candles. Choose `1m`, `3m`, `5m`, `15m`, `30m`, or `1h`.
+This bot trades Delta India perpetual futures using **EMA (length 15)** on completed mark-price candles. Choose `1m`, `3m`, `5m`, `15m`, `30m`, or `1h`.
 
-- Green SuperTrend: target a long position.
-- Red SuperTrend: target a short position.
-- A color change reverses the position after the candle closes.
+- A completed candle closing above EMA(15) targets a long position.
+- A completed candle closing below EMA(15) targets a short position.
+- If the signal changes, the bot reverses the position after the candle closes.
 
 The dashboard offers ETHUSD, SOLUSD, XRPUSD, BNBUSD, SNDKBUSD, SOXLBUSD, and MVLLBUSD. **Select all** is on by default.
 
@@ -27,7 +27,7 @@ python .\dashboard.py
 
 Open `http://127.0.0.1:8765`. The dashboard is bound to localhost by default. For VPS access, use an SSH tunnel rather than exposing the unauthenticated control page publicly.
 
-The bot places a separate reduce-only stop-market order 10 seconds after it detects an entry fill. The stop is 0.35% beyond SuperTrend and trails only to tighten as completed candles update. After a stop fills, that segment waits for one full candle before taking another entry.
+The bot places a separate reduce-only stop-market order 10 seconds after it detects an entry fill. The stop is 0.35% beyond EMA and trails only to tighten as completed candles update. After a stop fills, that segment waits for one full candle before taking another entry.
 
 The dashboard saves timeframe, segment selection, and shared lot size into `.env`. It retries temporary bot errors, but trading pauses while the exchange or API is unavailable.
 

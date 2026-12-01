@@ -1,6 +1,6 @@
-"""Delta India SuperTrend reversal bot for ETH, SOL, XRP, BNB, SNDKB, SOXL, and MVLL perpetuals.
+"""Delta India EMA reversal bot for ETH, SOL, XRP, BNB, SNDKB, SOXL, and MVLL perpetuals.
 
-Signals use Delta mark-price candles and SuperTrend(15, 3) on the selected timeframe.
+Signals use Delta mark-price candles and EMA(15) on the selected timeframe.
 The script only evaluates completed candles. Live order placement is disabled
 unless ENABLE_LIVE_TRADING=true is set in .env.
 """
@@ -36,15 +36,14 @@ API_SECRET = os.getenv("DELTA_API_SECRET", "").strip()
 LIVE_TRADING = os.getenv("ENABLE_LIVE_TRADING", "false").strip().lower() == "true"
 SUPPORTED_TIMEFRAMES = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600}
 TIMEFRAME = os.getenv("TIMEFRAME", "1m").strip().lower()
-ATR_LENGTH = 15
-FACTOR = 3.0
+EMA_LENGTH = 15
 CANDLE_LIMIT = 500
 # Check pending maker orders every 2 seconds, reprice five times, then use the
 # market fallback only after 12 seconds if any remainder is still unfilled.
 POLL_SECONDS = 2
 MAKER_TIMEOUT_SECONDS = 12
 MAKER_REPRICE_SECONDS = (2, 4, 6, 8, 10)
-SUPERTREND_STOP_OFFSET = Decimal("0.0035")
+EMA_STOP_OFFSET = Decimal("0.0035")
 STOP_ORDER_DELAY_SECONDS = 10
 PRODUCT_TICK_SIZES: dict[str, Decimal] = {}
 STOP_REQUESTED = False
@@ -59,9 +58,9 @@ logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s %(levelname)s %(message)s",
 )
-log = logging.getLogger("delta-supertrend")
+log = logging.getLogger("delta-ema")
 SESSION = requests.Session()
-SESSION.headers.update({"Accept": "application/json", "User-Agent": "delta-supertrend-python"})
+SESSION.headers.update({"Accept": "application/json", "User-Agent": "delta-ema-python"})
 PAPER_POSITIONS: dict[str, int] = {}
 LAST_KNOWN_POSITIONS: dict[str, int] = {}
 TRADE_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
@@ -120,7 +119,7 @@ def _auth_headers(method: str, path: str, query: str = "", body: str = "") -> di
         "api-key": API_KEY,
         "timestamp": timestamp,
         "signature": signature,
-        "User-Agent": "delta-supertrend-python",
+        "User-Agent": "delta-ema-python",
         "Content-Type": "application/json",
         "Accept": "application/json",
     }
@@ -163,62 +162,22 @@ def get_mark_candles(symbol: str, timeframe: str | None = None) -> pd.DataFrame:
     # Delta timestamps candle opening time in Unix seconds. Only use bars whose
     # full selected candle interval has elapsed, avoiding intrabar signals.
     frame = frame[frame["time"].astype(int) + SUPPORTED_TIMEFRAMES[timeframe] <= now].copy()
-    if len(frame) < ATR_LENGTH + 2:
+    if len(frame) < EMA_LENGTH + 2:
         raise RuntimeError(f"Not enough completed candles for MARK:{symbol}")
     for column in ("high", "low", "close"):
         frame[column] = pd.to_numeric(frame[column], errors="raise")
     return frame.reset_index(drop=True)
 
 
-def add_supertrend(frame: pd.DataFrame) -> pd.DataFrame:
-    """Calculate Wilder ATR and conventional SuperTrend bands/direction."""
+def add_ema(frame: pd.DataFrame) -> pd.DataFrame:
+    """Calculate EMA(15); close above it is long, close below it is short."""
     result = frame.copy()
-    previous_close = result["close"].shift(1)
-    true_range = pd.concat(
-        [
-            result["high"] - result["low"],
-            (result["high"] - previous_close).abs(),
-            (result["low"] - previous_close).abs(),
-        ],
-        axis=1,
-    ).max(axis=1)
-    atr = true_range.ewm(alpha=1 / ATR_LENGTH, adjust=False, min_periods=ATR_LENGTH).mean()
-    midpoint = (result["high"] + result["low"]) / 2
-    basic_upper = midpoint + FACTOR * atr
-    basic_lower = midpoint - FACTOR * atr
-
-    final_upper = basic_upper.copy()
-    final_lower = basic_lower.copy()
-    direction = pd.Series(index=result.index, dtype="int64")
-    supertrend = pd.Series(index=result.index, dtype="float64")
-
-    first_valid = atr.first_valid_index()
-    if first_valid is None:
-        raise RuntimeError("Could not calculate ATR")
-    direction.loc[first_valid] = 1
-    supertrend.loc[first_valid] = basic_lower.loc[first_valid]
-
-    for i in range(first_valid + 1, len(result)):
-        prior = i - 1
-        if basic_upper.iloc[i] < final_upper.iloc[prior] or result["close"].iloc[prior] > final_upper.iloc[prior]:
-            final_upper.iloc[i] = basic_upper.iloc[i]
-        else:
-            final_upper.iloc[i] = final_upper.iloc[prior]
-
-        if basic_lower.iloc[i] > final_lower.iloc[prior] or result["close"].iloc[prior] < final_lower.iloc[prior]:
-            final_lower.iloc[i] = basic_lower.iloc[i]
-        else:
-            final_lower.iloc[i] = final_lower.iloc[prior]
-
-        if direction.iloc[prior] == -1:
-            direction.iloc[i] = 1 if result["close"].iloc[i] > final_upper.iloc[i] else -1
-        else:
-            direction.iloc[i] = -1 if result["close"].iloc[i] < final_lower.iloc[i] else 1
-        supertrend.iloc[i] = final_lower.iloc[i] if direction.iloc[i] == 1 else final_upper.iloc[i]
-
-    result["direction"] = direction
-    result["supertrend"] = supertrend
-    return result.dropna(subset=["direction", "supertrend"]).reset_index(drop=True)
+    close = pd.to_numeric(result["close"], errors="raise")
+    result["ema"] = close.ewm(
+        span=EMA_LENGTH, adjust=False, min_periods=EMA_LENGTH
+    ).mean()
+    result["direction"] = close.ge(result["ema"]).map({True: 1, False: -1})
+    return result.dropna(subset=["direction", "ema"]).reset_index(drop=True)
 
 
 def signed_request(method: str, path: str, params: dict[str, Any] | None = None,
@@ -288,7 +247,7 @@ def get_strategy_open_orders(product_id: int) -> list[dict[str, Any]]:
 
 
 def get_strategy_open_stop_orders(product_id: int) -> list[dict[str, Any]]:
-    """Return only this bot's independent SuperTrend stop orders."""
+    """Return only this bot's independent EMA stop orders."""
     if not LIVE_TRADING:
         return []
     data = signed_request("GET", "/v2/orders", {"product_ids": product_id, "states": "open,pending"})
@@ -305,18 +264,18 @@ def cancel_order(product_id: int, order: dict[str, Any]) -> None:
     log.info("Cancelled strategy order %s for %s", order.get("id"), order.get("product_symbol"))
 
 
-def supertrend_stop_price(symbol: str, direction: int, supertrend: float) -> str:
-    """Place the stop 0.35% beyond the SuperTrend, rounded away from the market."""
+def ema_stop_price(symbol: str, direction: int, ema: float) -> str:
+    """Place the stop 0.35% beyond the EMA, rounded away from the market."""
     tick = get_product_tick_size(symbol)
-    level = Decimal(str(supertrend))
-    raw_price = level * (Decimal("1") - SUPERTREND_STOP_OFFSET
-                         if direction == 1 else Decimal("1") + SUPERTREND_STOP_OFFSET)
+    level = Decimal(str(ema))
+    raw_price = level * (Decimal("1") - EMA_STOP_OFFSET
+                         if direction == 1 else Decimal("1") + EMA_STOP_OFFSET)
     ticks = raw_price / tick
     rounded_ticks = ticks.to_integral_value(rounding=ROUND_FLOOR if direction == 1 else ROUND_CEILING)
     return format(rounded_ticks * tick, "f")
 
 
-def place_supertrend_stop(
+def place_ema_stop(
     contract: Contract, product_id: int, position: int, stop_price: str
 ) -> str | None:
     side = "sell" if position > 0 else "buy"
@@ -334,14 +293,14 @@ def place_supertrend_stop(
     }
     data = signed_request("POST", "/v2/orders", body_obj=payload)
     result = data.get("result", data)
-    log.warning("Placed separate reduce-only SuperTrend stop id=%s %s %s lots=%d at %s (0.35%% offset)",
+    log.warning("Placed separate reduce-only EMA stop id=%s %s %s lots=%d at %s (0.35%% offset)",
                 result.get("id"), contract.symbol, side, abs(position), stop_price)
     return str(result["id"]) if result.get("id") is not None else None
 
 
-def sync_supertrend_stop(
+def sync_ema_stop(
     contract: Contract, product_id: int, position: int, direction: int,
-    supertrend: float, candle_time: int,
+    ema: float, candle_time: int,
 ) -> None:
     """Place a separate stop 10 seconds after fill; then only tighten it."""
     if not LIVE_TRADING:
@@ -383,19 +342,19 @@ def sync_supertrend_stop(
     if keep is not None and keep.get("id") is not None:
         STOP_ACTIVE_ORDER_IDS[contract.symbol] = str(keep["id"])
 
-    # During a SuperTrend reversal, the existing position is being closed by the
+    # During an EMA reversal, the existing position is being closed by the
     # strategy. Keep its last valid protective stop until it closes; the newly
-    # flipped SuperTrend lies on the wrong side for calculating this position's stop.
+    # flipped EMA lies on the wrong side for calculating this position's stop.
     if direction != (1 if position > 0 else -1):
         return
 
-    desired_price = supertrend_stop_price(contract.symbol, direction, supertrend)
+    desired_price = ema_stop_price(contract.symbol, direction, ema)
     if keep is None:
         first_seen = STOP_FIRST_SEEN_AT.setdefault(contract.symbol, time.monotonic())
         elapsed = time.monotonic() - first_seen
         if elapsed < STOP_ORDER_DELAY_SECONDS:
             return
-        order_id = place_supertrend_stop(contract, product_id, position, desired_price)
+        order_id = place_ema_stop(contract, product_id, position, desired_price)
         if order_id:
             STOP_ACTIVE_ORDER_IDS[contract.symbol] = order_id
         STOP_FIRST_SEEN_AT.pop(contract.symbol, None)
@@ -420,7 +379,7 @@ def sync_supertrend_stop(
             "size": abs(position),
             "stop_price": desired_price if should_tighten else str(current_price),
         })
-        log.info("Updated SuperTrend stop for %s to %s (%d lots)",
+        log.info("Updated EMA stop for %s to %s (%d lots)",
                  contract.symbol, desired_price if should_tighten else current_price, abs(position))
 
 
@@ -638,28 +597,28 @@ def market_fallback_for_reversal(
 
 
 def reconcile_position(
-    contract: Contract, product_id: int, direction: int, supertrend: float, candle_time: int
+    contract: Contract, product_id: int, direction: int, ema: float, candle_time: int
 ) -> None:
     """Reconcile positions; submit close/open limits together on a trend reversal."""
     desired_sign = 1 if direction == 1 else -1
     current = get_position(product_id) if LIVE_TRADING else PAPER_POSITIONS.get(contract.symbol, 0)
-    sync_supertrend_stop(contract, product_id, current, direction, supertrend, candle_time)
+    sync_ema_stop(contract, product_id, current, direction, ema, candle_time)
     previous = LAST_KNOWN_POSITIONS.setdefault(contract.symbol, current)
     if current != previous:
         instrument = contract.symbol.removesuffix("USD")
         trend = "green" if direction == 1 else "red"
         if previous == 0 and current != 0:
             position_side = "long" if current > 0 else "short"
-            log_trade_event(f"{instrument} {position_side} opened at {abs(current)} lots because SuperTrend was {trend}")
+            log_trade_event(f"{instrument} {position_side} opened at {abs(current)} lots because EMA was {trend}")
         elif current == 0 and previous != 0:
             position_side = "long" if previous > 0 else "short"
-            log_trade_event(f"{instrument} {position_side} closed because SuperTrend was {trend}")
+            log_trade_event(f"{instrument} {position_side} closed because EMA was {trend}")
         elif previous * current < 0:
             position_side = "long" if current > 0 else "short"
-            log_trade_event(f"{instrument} reversed to {position_side} because SuperTrend was {trend}")
+            log_trade_event(f"{instrument} reversed to {position_side} because EMA was {trend}")
         else:
             position_side = "long" if current > 0 else "short"
-            log_trade_event(f"{instrument} {position_side} size changed to {abs(current)} lots while SuperTrend was {trend}")
+            log_trade_event(f"{instrument} {position_side} size changed to {abs(current)} lots while EMA was {trend}")
         LAST_KNOWN_POSITIONS[contract.symbol] = current
     existing_orders = get_strategy_open_orders(product_id)
     cooldown_candle = STOP_REENTRY_AFTER_CANDLE.get(contract.symbol)
@@ -709,16 +668,16 @@ def reconcile_position(
         trend = "green" if direction == 1 else "red"
         instrument = contract.symbol.removesuffix("USD")
         if close_order is None:
-            log.info("%s SuperTrend is %s; place reduce-only close limit %s lots=%d",
+            log.info("%s EMA is %s; place reduce-only close limit %s lots=%d",
                      contract.symbol, trend, close_side, abs(current))
             place_post_only_limit_order(contract.symbol, abs(current), close_side, reduce_only=True)
-            log_trade_event(f"{instrument} close order pending because SuperTrend turned {trend}")
+            log_trade_event(f"{instrument} close order pending because EMA turned {trend}")
         if open_order is None:
-            log.info("%s SuperTrend is %s; place new-side open limit %s lots=%d at the same time as close",
+            log.info("%s EMA is %s; place new-side open limit %s lots=%d at the same time as close",
                      contract.symbol, trend, open_side, contract.size)
             place_post_only_limit_order(contract.symbol, contract.size, open_side, reduce_only=False)
             position_side = "long" if desired_sign == 1 else "short"
-            log_trade_event(f"{instrument} {position_side} order pending alongside close because SuperTrend turned {trend}")
+            log_trade_event(f"{instrument} {position_side} order pending alongside close because EMA turned {trend}")
         if not LIVE_TRADING:
             PAPER_POSITIONS[contract.symbol] = desired_sign * contract.size
         return
@@ -749,17 +708,17 @@ def reconcile_position(
         manage_pending_maker_order(contract, product_id, direction, pending_order)
         return
 
-    log.info("%s SuperTrend is %s; place maker %s order %s lots=%d",
+    log.info("%s EMA is %s; place maker %s order %s lots=%d",
              contract.symbol, "green" if direction == 1 else "red", action, side, lots)
     place_post_only_limit_order(contract.symbol, lots, side, reduce_only=reduce_only)
     instrument = contract.symbol.removesuffix("USD")
     trend = "green" if direction == 1 else "red"
     if action == "open":
         position_side = "long" if direction == 1 else "short"
-        log_trade_event(f"{instrument} {position_side} order pending at {lots} lots because SuperTrend was {trend}")
+        log_trade_event(f"{instrument} {position_side} order pending at {lots} lots because EMA was {trend}")
     else:
         position_side = "long" if current > 0 else "short"
-        log_trade_event(f"{instrument} {position_side} close order pending because SuperTrend was {trend}")
+        log_trade_event(f"{instrument} {position_side} close order pending because EMA was {trend}")
     if not LIVE_TRADING:
         PAPER_POSITIONS[contract.symbol] = 0 if reduce_only else desired_sign * contract.size
 
@@ -826,13 +785,13 @@ def main() -> None:
             if time.monotonic() < retry_after.get(contract.symbol, 0):
                 return
             try:
-                candles = add_supertrend(get_mark_candles(contract.symbol))
+                candles = add_ema(get_mark_candles(contract.symbol))
                 latest = candles.iloc[-1]
                 candle_time = int(latest["time"])
                 # Reconcile each poll so maker orders are checked on a short
                 # cadence; only emit the candle summary once per completed bar.
                 reconcile_position(contract, product_ids[contract.symbol],
-                                   int(latest["direction"]), float(latest["supertrend"]), candle_time)
+                                   int(latest["direction"]), float(latest["ema"]), candle_time)
                 had_error = contract.symbol in retry_delay
                 retry_delay.pop(contract.symbol, None)
                 retry_after.pop(contract.symbol, None)
@@ -840,8 +799,8 @@ def main() -> None:
                     report_status("OK", f"Recovered; monitoring {contract.symbol}")
                 if last_processed.get(contract.symbol) != candle_time:
                     last_processed[contract.symbol] = candle_time
-                    log.info("%s close=%s supertrend=%s -> %s", contract.symbol,
-                             latest["close"], latest["supertrend"],
+                    log.info("%s close=%s ema=%s -> %s", contract.symbol,
+                             latest["close"], latest["ema"],
                              "LONG (green)" if int(latest["direction"]) == 1 else "SHORT (red)")
             except Exception as exc:
                 log.exception("Problem processing %s", contract.symbol)
