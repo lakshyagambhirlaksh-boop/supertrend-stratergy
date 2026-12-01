@@ -154,6 +154,8 @@ PAGE = r'''<!doctype html>
           <label><input class="segment-check" type="checkbox" value="XAUTUSD" style="width:16px"> XAUT</label>
           <label><input class="segment-check" type="checkbox" value="SNDKBUSD" style="width:16px"> SNDKBUSD</label>
         </div>
+        <button id="submitSegments" onclick="submitSegments()">Submit segments</button>
+        <p id="segmentSummary" class="note">Selected segments apply the next time you start the strategy.</p>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin:12px 0">
           <label id="lotsField" class="label">Lots for each selected segment<br><input id="lotsPerSegment" type="number" min="1" max="10000" step="1" value="1"></label>
         </div>
@@ -187,6 +189,8 @@ const $ = id => document.getElementById(id);
 let refreshing = false;
 let lotSizeDirty = false;
 let submittingLotSize = false;
+let segmentSelectionDirty = false;
+let submittingSegments = false;
 async function refresh() {
   if (refreshing) return;
   refreshing = true;
@@ -206,15 +210,17 @@ async function refresh() {
     $('timeframe').disabled = d.running;
     document.querySelectorAll('.segment-check').forEach(el => el.disabled = d.running);
     $('selectAllSegments').disabled = d.running;
+    $('submitSegments').disabled = d.running || submittingSegments;
     $('lotsPerSegment').disabled = false;
     $('submitLots').disabled = submittingLotSize;
     if (!lotSizeDirty && !submittingLotSize) $('lotsPerSegment').value = d.sizes.LOTS_PER_SEGMENT;
     if (d.timeframe) $('timeframe').value = d.timeframe;
-    if (d.segment) {
+    if (d.segment && !segmentSelectionDirty) {
       const active = d.segment.split(',');
       document.querySelectorAll('.segment-check').forEach(el => el.checked = active.includes(el.value));
-      $('selectAllSegments').checked = active.length === 6;
-      $('selectAllSegments').indeterminate = active.length > 0 && active.length < 6;
+      const segmentCount = document.querySelectorAll('.segment-check').length;
+      $('selectAllSegments').checked = active.length === segmentCount;
+      $('selectAllSegments').indeterminate = active.length > 0 && active.length < segmentCount;
     }
     updateLotSummary();
     updateLotVisibility();
@@ -261,6 +267,32 @@ function formatActivityPnl(value, currency) { const pnl = Number(value); return 
 function selectedSymbols() {
   return ['ETHUSD','SOLUSD','XRPUSD','BNBUSD','XAUTUSD','SNDKBUSD','SOXLBUSD','MVLLBUSD'].filter(symbol =>
     document.querySelector(`.segment-check[value="${symbol}"]`).checked);
+}
+async function submitSegments() {
+  const symbols = selectedSymbols();
+  if (!symbols.length) {
+    $('segmentSummary').className = 'note error';
+    $('segmentSummary').textContent = 'Select at least one trading segment.';
+    return;
+  }
+  submittingSegments = true;
+  $('submitSegments').disabled = true;
+  $('segmentSummary').className = 'note';
+  $('segmentSummary').textContent = 'Saving selected segments…';
+  try {
+    const r = await fetch('/api/settings', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({timeframe:$('timeframe').value,segment:symbols.join(',')})});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Could not save trading segments.');
+    segmentSelectionDirty = false;
+    $('segmentSummary').textContent = `Saved for next start: ${symbols.map(s => s.replace('USD','')).join(', ')}.`;
+    refresh();
+  } catch (e) {
+    $('segmentSummary').className = 'note error';
+    $('segmentSummary').textContent = e.message || 'Could not reach the dashboard to save segments.';
+  } finally {
+    submittingSegments = false;
+    $('submitSegments').disabled = false;
+  }
 }
 function updateLotVisibility() {}
 function updateLotSummary(message) {
@@ -345,20 +377,24 @@ async function saveSettings() {
   if (!symbols.length) return;
   const r = await fetch('/api/settings', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({timeframe:$('timeframe').value,segment:symbols.join(',')})});
   if (!r.ok) { const d=await r.json(); alert(d.error || 'Could not save settings.'); }
+  else segmentSelectionDirty = false;
 }
 $("timeframe").addEventListener('change', rememberTimeframe);
 function onSegmentCheckboxChange() {
+  segmentSelectionDirty = true;
   const count = selectedSymbols().length;
-  $('selectAllSegments').checked = count === 6;
-  $('selectAllSegments').indeterminate = count > 0 && count < 6;
+  const segmentCount = document.querySelectorAll('.segment-check').length;
+  $('selectAllSegments').checked = count === segmentCount;
+  $('selectAllSegments').indeterminate = count > 0 && count < segmentCount;
   updateLotSummary();
-  updateLotVisibility(); saveSettings();
+  updateLotVisibility();
 }
 document.querySelectorAll('.segment-check').forEach(el => el.addEventListener('change', onSegmentCheckboxChange));
 $('selectAllSegments').addEventListener('change', () => {
+  segmentSelectionDirty = true;
   document.querySelectorAll('.segment-check').forEach(el => el.checked = $('selectAllSegments').checked);
   updateLotSummary();
-  updateLotVisibility(); saveSettings();
+  updateLotVisibility();
 });
 $("lotsPerSegment").addEventListener('input', () => { lotSizeDirty = true; updateLotSummary(); });
 refresh(); setInterval(refresh, 2000);
