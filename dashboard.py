@@ -138,7 +138,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta EMA 9/21 Strategy</h1><p class="sub">ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · EMA 9/21 crossover · RSI(14) targets 75/25 · no automatic stop loss</p></div>
+    <div><h1>Delta EMA 9/21 Strategy</h1><p class="sub">ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · EMA 9/21 crossover · rolling 20-candle stop · RSI(14) targets 75/25</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checking…</div></div>
   </div>
   <div class="grid">
@@ -238,7 +238,7 @@ async function refresh() {
       const pendingText = pending ? `<small class="pending-order">ORDER PENDING · ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
       const pnlText = formatPnl(p.unrealized_pnl);
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade" onclick="closeTrade('${p.symbol}')">Close trade</button></div><div class="open-trade-details">Running P&amp;L: ${pnlText}<br>Stop loss: ${stopText}</div>${pendingText}</div>`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade" onclick="closeTrade('${p.symbol}')">Close trade</button></div><div class="open-trade-details">Running P&amp;L: ${pnlText}<br>20-candle SL: ${stopText}</div>${pendingText}</div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -1139,7 +1139,7 @@ def close_position():
         if position == 0:
             return jsonify(ok=True, message=f"{symbol} is already flat.")
 
-        # Clear this bot's pending entry and EMA60 stop before submitting the
+        # Clear this bot's pending entry and protective stop before submitting the
         # reduce-only close. User-created orders are left untouched.
         for order in get_strategy_open_orders(product_id):
             cancel_order(product_id, order)

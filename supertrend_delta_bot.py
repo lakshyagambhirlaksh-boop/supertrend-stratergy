@@ -43,6 +43,7 @@ EMA_SLOW_LENGTH = 21
 RSI_LENGTH = 14
 RSI_LONG_TARGET = 75.0
 RSI_SHORT_TARGET = 25.0
+STOP_LOOKBACK_CANDLES = 20
 EXIT_COOLDOWN_SECONDS = 5 * 60
 EXIT_COOLDOWN_FILE = Path(__file__).with_name(".strategy_exit_cooldowns.json")
 CANDLE_LIMIT = 500
@@ -308,18 +309,69 @@ def get_strategy_open_stops(product_id: int) -> list[dict[str, Any]]:
             and order.get("stop_order_type") == "stop_loss_order"]
 
 
-def cancel_legacy_ema60_stops(contracts: list[Contract], product_ids: dict[str, int]) -> None:
-    """Remove EMA60 stop orders left by older bot versions after upgrading."""
+def rolling_candle_stop_price(symbol: str, position: int, level: float) -> str:
+    """Round the 20-candle low/high to a valid Delta price tick."""
+    tick = get_product_tick_size(symbol)
+    ticks = Decimal(str(level)) / tick
+    rounding = ROUND_FLOOR if position > 0 else ROUND_CEILING
+    return format(ticks.to_integral_value(rounding=rounding) * tick, "f")
+
+
+def place_rolling_candle_stop(contract: Contract, product_id: int, position: int, price: str) -> None:
+    side = "sell" if position > 0 else "buy"
+    payload = {
+        "product_id": product_id,
+        "size": abs(position),
+        "side": side,
+        "order_type": "market_order",
+        "stop_order_type": "stop_loss_order",
+        "stop_price": price,
+        "stop_trigger_method": "mark_price",
+        "reduce_only": True,
+        "time_in_force": "gtc",
+        "client_order_id": f"stsl-{contract.symbol}-{int(time.time())}-{uuid.uuid4().hex[:5]}",
+    }
+    data = signed_request("POST", "/v2/orders", body_obj=payload)
+    result = data.get("result", data)
+    log.warning("Placed reduce-only 20-candle stop id=%s %s %s lots=%d at %s",
+                result.get("id"), contract.symbol, side, abs(position), price)
+
+
+def sync_rolling_candle_stop(contract: Contract, product_id: int, position: int,
+                             level: float) -> None:
+    """Keep the reduce-only Delta stop at the last 20 completed candles' extreme."""
     if not LIVE_TRADING:
         return
-    def cancel_for_contract(contract: Contract) -> None:
-        product_id = product_ids[contract.symbol]
-        for order in get_strategy_open_stops(product_id):
+    stops = get_strategy_open_stops(product_id)
+    if position == 0:
+        for order in stops:
             cancel_order(product_id, order)
-            log.warning("Removed legacy EMA60 stop for %s; no automatic stop loss is configured", contract.symbol)
+        return
 
-    with ThreadPoolExecutor(max_workers=min(6, len(contracts))) as pool:
-        list(pool.map(cancel_for_contract, contracts))
+    expected_side = "sell" if position > 0 else "buy"
+    matching = [order for order in stops
+                if order.get("side") == expected_side and bool(order.get("reduce_only"))]
+    keep = matching[0] if matching else None
+    for order in stops:
+        if keep is None or order.get("id") != keep.get("id"):
+            cancel_order(product_id, order)
+
+    desired_price = rolling_candle_stop_price(contract.symbol, position, level)
+    if keep is None:
+        place_rolling_candle_stop(contract, product_id, position, desired_price)
+        return
+
+    current_price = str(keep.get("stop_price", ""))
+    current_size = int(keep.get("size", keep.get("unfilled_size", 0)) or 0)
+    if current_price != desired_price or current_size != abs(position):
+        signed_request("PUT", "/v2/orders", body_obj={
+            "id": keep["id"],
+            "product_id": product_id,
+            "size": abs(position),
+            "stop_price": desired_price,
+        })
+        log.info("Updated 20-candle stop for %s to %s (%d lots)",
+                 contract.symbol, desired_price, abs(position))
 
 
 def reprice_post_only_order(product_id: int, symbol: str, order: dict[str, Any]) -> None:
@@ -537,11 +589,14 @@ def market_fallback_for_reversal(
 
 def reconcile_position(
     contract: Contract, product_id: int, direction: int, rsi: float,
+    long_stop_level: float, short_stop_level: float,
     rsi_long_trigger: bool, rsi_short_trigger: bool,
 ) -> None:
     """Manage EMA reversals and RSI take-profit exits for this contract."""
     desired_sign = 1 if direction == 1 else -1
     current = get_position(product_id) if LIVE_TRADING else PAPER_POSITIONS.get(contract.symbol, 0)
+    stop_level = long_stop_level if current >= 0 else short_stop_level
+    sync_rolling_candle_stop(contract, product_id, current, stop_level)
     previous = LAST_KNOWN_POSITIONS.setdefault(contract.symbol, current)
     if current != previous:
         instrument = contract.symbol.removesuffix("USD")
@@ -745,7 +800,6 @@ def main() -> None:
                     resolved_ids = list(pool.map(get_product_id, [c.symbol for c in contracts]))
                 product_ids = {contract.symbol: product_id
                                for contract, product_id in zip(contracts, resolved_ids)}
-                cancel_legacy_ema60_stops(contracts, product_ids)
                 report_status("OK", "Connected; monitoring selected contracts")
                 break
             except Exception as exc:
@@ -763,11 +817,15 @@ def main() -> None:
                 latest = candles.iloc[-1]
                 previous_rsi = float(candles.iloc[-2]["rsi"])
                 current_rsi = float(latest["rsi"])
+                recent_candles = candles.tail(STOP_LOOKBACK_CANDLES)
+                long_stop_level = float(recent_candles["low"].min())
+                short_stop_level = float(recent_candles["high"].max())
                 candle_time = int(latest["time"])
                 # Reconcile each poll so maker orders are checked on a short
                 # cadence; only emit the candle summary once per completed bar.
                 reconcile_position(contract, product_ids[contract.symbol],
                                    int(latest["direction"]), current_rsi,
+                                   long_stop_level, short_stop_level,
                                    previous_rsi < RSI_LONG_TARGET <= current_rsi,
                                    previous_rsi > RSI_SHORT_TARGET >= current_rsi)
                 had_error = contract.symbol in retry_delay
@@ -777,8 +835,9 @@ def main() -> None:
                     report_status("OK", f"Recovered; monitoring {contract.symbol}")
                 if last_processed.get(contract.symbol) != candle_time:
                     last_processed[contract.symbol] = candle_time
-                    log.info("%s close=%s ema9=%s ema21=%s rsi14=%s -> %s", contract.symbol,
+                    log.info("%s close=%s ema9=%s ema21=%s rsi14=%s stop20_low=%s stop20_high=%s -> %s", contract.symbol,
                              latest["close"], latest["ema_fast"], latest["ema_slow"], latest["rsi"],
+                             long_stop_level, short_stop_level,
                              "LONG (green)" if int(latest["direction"]) == 1 else "SHORT (red)")
             except Exception as exc:
                 log.exception("Problem processing %s", contract.symbol)
