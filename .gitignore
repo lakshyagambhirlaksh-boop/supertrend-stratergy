@@ -10,5 +10,7 @@ dashboard.log
 .strategy_exit_cooldowns.tmp
 .strategy_trailing_stops.json
 .strategy_trailing_stops.tmp
+.manual_close_reprice_state.json
+.manual_close_reprice_state.tmp
 .venv/
 venv/
