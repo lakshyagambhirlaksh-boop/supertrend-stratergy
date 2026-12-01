@@ -187,7 +187,7 @@ PAGE = r'''<!doctype html>
       <p class="note">On errors, the strategy stays running and retries; it pauses order placement while recovering. Stop cancels pending bot orders and leaves open positions as they are.</p>
     </section>
     <section class="card positions-card">
-      <div class="label">Current Delta positions and mark prices</div>
+      <div class="label">Open strategy trades</div>
       <div id="positions"><p class="note">Loading positions…</p></div>
     </section>
     <section class="card connection-card">
@@ -245,14 +245,20 @@ async function refresh() {
     updateLotSummary();
     updateLotVisibility();
     if (d.positions_error) $('positions').innerHTML = `<p class="error">Could not read Delta positions: ${escapeHtml(d.positions_error)}</p>`;
-    else $('positions').innerHTML = d.positions.map(p => {
+    else {
+      const openPositions = d.positions.filter(p => Number(p.size) !== 0);
+      $('positions').innerHTML = openPositions.length ? openPositions.map(p => {
       const pending = p.pending_order;
       const pendingText = pending ? `<small class="pending-order">ORDER PENDING · ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
-      const pnlText = p.size ? formatPnl(p.unrealized_pnl) : 'N/A';
+      const pnlText = formatPnl(p.unrealized_pnl);
       const ema60Level = p.ema60_level == null ? 'unavailable' : `${formatPrice(p.ema60_level)} USD`;
       const exchangeStop = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
-      return `<div class="trade-row"><span class="position-main"><b>${p.symbol}</b><small class="market-price">Mark price: ${p.mark_price ? formatPrice(p.mark_price) + ' USD' : 'unavailable'}</small><small class="risk-detail">Running P&amp;L: ${pnlText} | EMA 60: ${ema60Level} | Delta SL order: ${exchangeStop}</small>${pendingText}</span><span class="chip ${p.size > 0 ? 'long' : p.size < 0 ? 'short' : 'flat'}">${p.size > 0 ? 'LONG' : p.size < 0 ? 'SHORT' : 'FLAT'} · ${Math.abs(p.size)} lots</span></div>`;
-    }).join('');
+      const stopText = p.stop_loss && p.stop_loss !== 'unavailable'
+        ? `${formatPrice(p.stop_loss)} USD`
+        : `Not set · EMA60 ${ema60Level}`;
+      return `<div class="trade-row"><span class="position-main"><b>${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</b><small class="risk-detail">Running P&amp;L: ${pnlText} | EMA 60 SL: ${stopText}</small>${pendingText}</span></div>`;
+      }).join('') : '<p class="note">No open strategy trades.</p>';
+    }
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
     $('apiConnection').className = `connection-value ${d.positions_error ? 'error' : 'on'}`;
     $('publicIp').textContent = d.public_ip || 'Unavailable';
@@ -747,17 +753,6 @@ def get_inr_account_balance() -> tuple[str | None, str | None]:
     return value, error
 
 
-def get_mark_price(symbol: str) -> str | None:
-    response = requests.get(f"{API_BASE}/v2/tickers/{symbol}", timeout=5)
-    response.raise_for_status()
-    payload = response.json()
-    if not payload.get("success"):
-        raise RuntimeError(f"Delta ticker API error: {payload}")
-    ticker = payload.get("result") or {}
-    price = ticker.get("mark_price")
-    return str(price) if price is not None else None
-
-
 def get_margined_positions(product_ids: list[int]) -> dict[str, dict[str, Any]]:
     data = signed_request("GET", "/v2/positions/margined", {
         "product_ids": ",".join(str(product_id) for product_id in product_ids),
@@ -824,10 +819,6 @@ def build_status_snapshot() -> dict[str, Any]:
                 except Exception:
                     ema60_level = None
                 try:
-                    mark_price = get_mark_price(symbol)
-                except Exception:
-                    mark_price = None
-                try:
                     orders = get_open_orders(product_id)
                     bot_orders = [o for o in orders if str(o.get("client_order_id", "")).startswith("stbot-")]
                     order = bot_orders[0] if bot_orders else None
@@ -850,7 +841,7 @@ def build_status_snapshot() -> dict[str, Any]:
                             break
                 margin_position = margined.get(symbol, {})
                 return {"symbol": symbol, "size": position_size,
-                        "mark_price": mark_price, "pending_order": pending_order,
+                        "pending_order": pending_order,
                         "unrealized_pnl": margin_position.get("unrealized_pnl"),
                         "ema60_level": ema60_level,
                         "stop_loss": stop_loss,

@@ -144,12 +144,6 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
         for symbol, product_id in products.items():
             position = bot.get_position(product_id)
             api_authenticated = True
-            ticker_response = bot.SESSION.get(f"{bot.API_BASE}/v2/tickers/{symbol}", timeout=8)
-            ticker_response.raise_for_status()
-            ticker_data = ticker_response.json()
-            if not ticker_data.get("success"):
-                raise RuntimeError(f"Delta ticker API error: {ticker_data}")
-            ticker = ticker_data.get("result") or {}
             orders_data = bot.signed_request("GET", "/v2/orders", {
                 "product_ids": product_id, "states": "open,pending",
             })
@@ -164,7 +158,6 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
             rows.append({
                 "symbol": symbol,
                 "position": position,
-                "mark": ticker.get("mark_price"),
                 "pnl": margined.get(symbol, {}).get("unrealized_pnl"),
                 "stop": stop_loss,
                 "ema60": ema60_level,
@@ -310,19 +303,22 @@ def run() -> None:
 
     with right:
         with st.container(border=True):
-            st.subheader("Current Delta positions and mark prices")
+            st.subheader("Open strategy trades")
             if error:
                 st.error(f"Delta data unavailable: {error}")
-            for row in rows:
-                cols = st.columns([1.1, 1.1, 1.2, 1.4, 1])
-                cols[0].markdown(f"**{row['symbol']}**")
-                cols[1].markdown("LONG" if row["position"] > 0 else "SHORT" if row["position"] < 0 else "FLAT")
-                cols[2].caption(f"Mark price: {float(row['mark']):.2f}" if row["mark"] is not None else "Mark price: N/A")
+            open_rows = [row for row in rows if int(row["position"]) != 0]
+            if not open_rows and not error:
+                st.info("No open strategy trades.")
+            for row in open_rows:
+                cols = st.columns([1.2, 1, 1.4, 1.8])
+                side = "LONG" if row["position"] > 0 else "SHORT"
+                cols[0].markdown(f"**{row['symbol']} · {side} · {abs(row['position'])} lots**")
                 pnl_text = str(row["pnl"]) if row["pnl"] is not None else "N/A"
                 ema60_text = f"{float(row['ema60']):.2f}" if row.get("ema60") is not None else "N/A"
-                delta_stop_text = row["stop"] or "Not set"
-                cols[3].caption(f"Running P&L: {pnl_text} | EMA 60: {ema60_text} | Delta SL: {delta_stop_text}")
-                cols[4].markdown(f"**{abs(row['position'])} lots**")
+                delta_stop_text = f"{float(row['stop']):.2f}" if row["stop"] else f"Not set (EMA60 {ema60_text})"
+                cols[1].caption(f"Running P&L: {pnl_text}")
+                cols[2].caption(f"EMA 60 SL: {delta_stop_text}")
+                cols[3].caption("Stop order is active in Delta" if row["stop"] else "Delta stop order not set")
                 pending = row["pending"]
                 if pending:
                     st.caption(f"{row['symbol']} pending: {pending.get('side', '').upper()} | {pending.get('unfilled_size', pending.get('size', 0))} lots | limit {pending.get('limit_price', 'N/A')}")
