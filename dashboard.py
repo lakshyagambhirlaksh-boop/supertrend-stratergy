@@ -154,7 +154,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta EMA</h1><p class="sub">ETH, SOL, XRP, BNB, SNDKB, SOXL and MVLL perpetuals · EMA 15 · mark-price candles</p></div>
+    <div><h1>Delta EMA</h1><p class="sub">ETH, SOL, XRP, BNB, SNDKB, SOXL and MVLL perpetuals · EMA 9, 21 · mark-price candles</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checking…</div></div>
   </div>
   <div class="grid">
