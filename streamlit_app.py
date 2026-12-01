@@ -131,7 +131,6 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
     if not bot.API_KEY or not bot.API_SECRET:
         return rows, "Add Delta API credentials to Streamlit app secrets.", None, False
     try:
-        timeframe = str(st.session_state.get("timeframe_select", os.getenv("TIMEFRAME", "1m"))).lower()
         products = {symbol: bot.get_product_id(symbol) for symbol in POSITIONS_SYMBOLS}
         margined: dict[str, dict[str, Any]] = {}
         try:
@@ -153,14 +152,11 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
                               for o in orders
                               if o.get("stop_order_type") == "stop_loss_order"
                               or o.get("bracket_stop_loss_price")), None)
-            ema_frame = bot.add_ema(bot.get_mark_candles(symbol, timeframe))
-            ema60_level = float(ema_frame.iloc[-1]["ema_stop"])
             rows.append({
                 "symbol": symbol,
                 "position": position,
                 "pnl": margined.get(symbol, {}).get("unrealized_pnl"),
                 "stop": stop_loss,
-                "ema60": ema60_level,
                 "pending": pending,
             })
     except Exception as exc:
@@ -246,7 +242,7 @@ def run() -> None:
     title_col, api_col = st.columns([4, 1])
     with title_col:
         st.title("Delta EMA 9/21 Strategy")
-        st.caption("ETHUSD / SOLUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | EMA 9/21 crossover | EMA 60 stop | RSI(14) targets 75/25 | Delta mark-price candles")
+        st.caption("ETHUSD / SOLUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | EMA 9/21 crossover | RSI(14) targets 75/25 | no automatic stop loss")
     with api_col:
         if api_authenticated:
             label, color = "CONNECTED", "#008b69"
@@ -336,9 +332,8 @@ def run() -> None:
                     side = "LONG" if row["position"] > 0 else "SHORT"
                     st.markdown(f"<div class='open-trade-title'>{row['symbol']} &middot; {side} &middot; {abs(row['position'])} lots</div>", unsafe_allow_html=True)
                     pnl_text = str(row["pnl"]) if row["pnl"] is not None else "N/A"
-                    ema60_text = f"{float(row['ema60']):.2f}" if row.get("ema60") is not None else "N/A"
-                    delta_stop_text = f"{float(row['stop']):.2f}" if row["stop"] else f"Not set (EMA60 {ema60_text})"
-                    st.markdown(f"<div class='open-trade-detail'>Running P&amp;L: {pnl_text}<br>EMA 60 SL: {delta_stop_text}<br>{'Stop order is active in Delta' if row['stop'] else 'Delta stop order not set'}</div>", unsafe_allow_html=True)
+                    delta_stop_text = f"{float(row['stop']):.2f}" if row["stop"] else "Not set"
+                    st.markdown(f"<div class='open-trade-detail'>Running P&amp;L: {pnl_text}<br>Stop loss: {delta_stop_text}</div>", unsafe_allow_html=True)
                     pending = row["pending"]
                     if pending:
                         st.caption(f"Pending: {pending.get('side', '').upper()} | {pending.get('unfilled_size', pending.get('size', 0))} lots | limit {pending.get('limit_price', 'N/A')}")

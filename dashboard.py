@@ -29,9 +29,7 @@ from supertrend_delta_bot import (  # noqa: E402
     API_BASE,
     LIVE_TRADING,
     SUPPORTED_TIMEFRAMES,
-    add_ema,
     cancel_order,
-    get_mark_candles,
     get_position,
     get_product_id,
     get_strategy_open_orders,
@@ -78,8 +76,6 @@ ip_cache: dict[str, Any] = {"address": None, "checked_at": 0.0, "error": None}
 ip_lock = threading.Lock()
 product_id_cache: dict[str, int] = {}
 product_id_cache_lock = threading.Lock()
-ema60_cache_lock = threading.Lock()
-ema60_cache: dict[tuple[str, str], tuple[int, float, int]] = {}
 status_snapshot_lock = threading.Lock()
 status_snapshot: dict[str, Any] | None = None
 trade_activity_lock = threading.Lock()
@@ -102,23 +98,6 @@ def get_dashboard_product_ids(symbols: tuple[str, ...]) -> dict[str, int]:
             product_id_cache.update(resolved)
     with product_id_cache_lock:
         return {symbol: product_id_cache[symbol] for symbol in symbols}
-
-
-def get_ema60_reference(symbol: str, timeframe: str) -> tuple[float, int]:
-    """Return the latest completed EMA 60 value and EMA 9/21 direction."""
-    seconds = SUPPORTED_TIMEFRAMES[timeframe]
-    bar = int(time.time()) // seconds
-    key = (symbol, timeframe)
-    with ema60_cache_lock:
-        cached = ema60_cache.get(key)
-        if cached and cached[0] == bar:
-            return cached[1], cached[2]
-    candles = add_ema(get_mark_candles(symbol, timeframe))
-    value = float(candles.iloc[-1]["ema_stop"])
-    direction = int(candles.iloc[-1]["direction"])
-    with ema60_cache_lock:
-        ema60_cache[key] = (bar, value, direction)
-    return value, direction
 
 
 PAGE = r'''<!doctype html>
@@ -159,7 +138,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta EMA 9/21 Strategy</h1><p class="sub">ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · EMA 9/21 crossover · EMA 60 stop · RSI(14) targets 75/25</p></div>
+    <div><h1>Delta EMA 9/21 Strategy</h1><p class="sub">ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · EMA 9/21 crossover · RSI(14) targets 75/25 · no automatic stop loss</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checking…</div></div>
   </div>
   <div class="grid">
@@ -258,12 +237,8 @@ async function refresh() {
       const pending = p.pending_order;
       const pendingText = pending ? `<small class="pending-order">ORDER PENDING · ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
       const pnlText = formatPnl(p.unrealized_pnl);
-      const ema60Level = p.ema60_level == null ? 'unavailable' : `${formatPrice(p.ema60_level)} USD`;
-      const exchangeStop = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
-      const stopText = p.stop_loss && p.stop_loss !== 'unavailable'
-        ? `${formatPrice(p.stop_loss)} USD`
-        : `Not set · EMA60 ${ema60Level}`;
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade" onclick="closeTrade('${p.symbol}')">Close trade</button></div><div class="open-trade-details">Running P&amp;L: ${pnlText}<br>EMA 60 SL: ${stopText}</div>${pendingText}</div>`;
+      const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade" onclick="closeTrade('${p.symbol}')">Close trade</button></div><div class="open-trade-details">Running P&amp;L: ${pnlText}<br>Stop loss: ${stopText}</div>${pendingText}</div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -817,7 +792,6 @@ def build_status_snapshot() -> dict[str, Any]:
     positions_error = None
     trade_activity: list[dict[str, Any]] = []
     trade_activity_error = None
-    strategy_timeframe = active_timeframe if running and active_timeframe else selected_timeframe
     if API_KEY and API_SECRET:
         try:
             symbols = ("ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
@@ -833,11 +807,6 @@ def build_status_snapshot() -> dict[str, Any]:
             def read_symbol(symbol: str) -> dict[str, Any]:
                 product_id = product_ids[symbol]
                 position_size = get_position(product_id)
-                try:
-                    ema60_level, ema_direction = get_ema60_reference(symbol, strategy_timeframe)
-                except Exception:
-                    ema60_level = None
-                    ema_direction = None
                 try:
                     orders = get_open_orders(product_id)
                     bot_orders = [o for o in orders if str(o.get("client_order_id", "")).startswith("stbot-")]
@@ -863,8 +832,6 @@ def build_status_snapshot() -> dict[str, Any]:
                 return {"symbol": symbol, "size": position_size,
                         "pending_order": pending_order,
                         "unrealized_pnl": margin_position.get("unrealized_pnl"),
-                        "ema60_level": ema60_level,
-                        "ema_direction": ema_direction,
                         "stop_loss": stop_loss,
                         }
 
