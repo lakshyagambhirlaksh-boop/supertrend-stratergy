@@ -530,8 +530,9 @@ def manage_pending_maker_order(
 
 
 def place_post_only_limit_order(
-    symbol: str, lots: int, side: str, reduce_only: bool = False
-) -> None:
+    symbol: str, lots: int, side: str, reduce_only: bool = False,
+    client_order_prefix: str = "stbot",
+) -> str | None:
     limit_price = get_best_quote(symbol, side)
     payload = {
         "product_symbol": symbol,
@@ -542,12 +543,12 @@ def place_post_only_limit_order(
         "time_in_force": "gtc",
         "post_only": True,
         "reduce_only": reduce_only,
-        "client_order_id": f"stbot-{symbol}-{int(time.time())}-{uuid.uuid4().hex[:6]}",
+        "client_order_id": f"{client_order_prefix}-{symbol}-{int(time.time())}-{uuid.uuid4().hex[:6]}",
     }
     if not LIVE_TRADING:
         log.warning("PAPER MODE: would place post-only %s %s lots=%d price=%s reduce_only=%s",
                     symbol, side, lots, limit_price, reduce_only)
-        return
+        return None
     for attempt in range(4):
         payload["limit_price"] = limit_price
         try:
@@ -555,7 +556,7 @@ def place_post_only_limit_order(
             result = data.get("result", data)
             log.info("Delta accepted post-only limit order id=%s %s %s lots=%d at %s state=%s",
                      result.get("id"), symbol, side, lots, limit_price, result.get("state"))
-            return
+            return limit_price
         except RuntimeError as exc:
             if "immediate_execution_post_only" not in str(exc) or attempt == 3:
                 raise

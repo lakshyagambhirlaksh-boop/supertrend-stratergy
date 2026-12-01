@@ -152,6 +152,10 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
             })
             orders = orders_data.get("result", [])
             pending = next((o for o in orders if str(o.get("client_order_id", "")).startswith("stbot-")), None)
+            manual_close = next((o for o in orders if str(o.get("client_order_id", "")).startswith(f"manualclose-{symbol}-")), None)
+            if position == 0 and manual_close is not None:
+                bot.cancel_order(product_id, manual_close)
+                manual_close = None
             stop_loss = next((o.get("bracket_stop_loss_price") or o.get("stop_price")
                               for o in orders
                               if o.get("stop_order_type") == "stop_loss_order"
@@ -163,6 +167,7 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
                 "pnl": margined.get(symbol, {}).get("unrealized_pnl"),
                 "stop": stop_loss,
                 "pending": pending,
+                "manual_close": manual_close,
             })
     except Exception as exc:
         error = str(exc)
@@ -178,23 +183,31 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
 
 
 def _close_position(symbol: str) -> str:
-    """Cancel this bot's pending orders and submit a reduce-only market close."""
+    """Place or cancel a reduce-only post-only maker close order."""
     if not bot.LIVE_TRADING or not bot.API_KEY or not bot.API_SECRET:
         raise RuntimeError("Live Delta trading is not configured.")
     product_id = bot.get_product_id(symbol)
+    order_data = bot.signed_request("GET", "/v2/orders", {
+        "product_ids": product_id, "states": "open,pending",
+    })
+    manual_order = next((order for order in order_data.get("result", [])
+                         if str(order.get("client_order_id", "")).startswith(f"manualclose-{symbol}-")), None)
+    if manual_order is not None:
+        bot.cancel_order(product_id, manual_order)
+        return f"Pending {symbol} maker close cancelled."
     position = bot.get_position(product_id)
     if position == 0:
         return f"{symbol} is already flat."
     for order in bot.get_strategy_open_orders(product_id):
         bot.cancel_order(product_id, order)
-    for order in bot.get_strategy_open_stops(product_id):
-        bot.cancel_order(product_id, order)
     position = bot.get_position(product_id)
     if position == 0:
         return f"{symbol} position is already closed."
     side = "sell" if position > 0 else "buy"
-    bot.place_market_order(symbol, abs(position), side, reduce_only=True)
-    return f"Reduce-only market close submitted for {symbol}."
+    limit_price = bot.place_post_only_limit_order(
+        symbol, abs(position), side, reduce_only=True, client_order_prefix="manualclose"
+    )
+    return f"Reduce-only maker close placed for {symbol} at {limit_price} USD. It will remain pending until filled."
 
 
 @st.cache_data(ttl=10, show_spinner=False)
@@ -344,13 +357,19 @@ def run() -> None:
                     if pending:
                         st.caption(f"Pending: {pending.get('side', '').upper()} | {pending.get('unfilled_size', pending.get('size', 0))} lots | limit {pending.get('limit_price', 'N/A')}")
                     symbol = row["symbol"]
-                    if st.button("Close trade", key=f"close_trade_{symbol}"):
+                    manual_close = row.get("manual_close")
+                    close_label = "Cancel maker close" if manual_close else "Close trade"
+                    if st.button(close_label, key=f"close_trade_{symbol}"):
                         st.session_state["confirm_close_symbol"] = symbol
                         st.rerun()
                     if st.session_state.get("confirm_close_symbol") == symbol:
-                        st.warning("This submits a reduce-only market order and may incur taker fees.")
+                        if manual_close:
+                            st.warning("Cancel the pending reduce-only maker close order?")
+                        else:
+                            st.warning("This submits a reduce-only post-only maker close. It may remain pending and will not switch to market.")
                         confirm_col, cancel_col = st.columns(2)
-                        if confirm_col.button("Confirm market close", key=f"confirm_close_{symbol}", type="primary"):
+                        confirm_label = "Confirm cancel" if manual_close else "Confirm maker close"
+                        if confirm_col.button(confirm_label, key=f"confirm_close_{symbol}", type="primary"):
                             try:
                                 st.success(_close_position(symbol))
                                 st.session_state.pop("confirm_close_symbol", None)

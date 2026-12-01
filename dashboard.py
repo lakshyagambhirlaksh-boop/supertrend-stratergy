@@ -34,8 +34,7 @@ from supertrend_delta_bot import (  # noqa: E402
     get_product_id,
     get_mark_price,
     get_strategy_open_orders,
-    get_strategy_open_stops,
-    place_market_order,
+    place_post_only_limit_order,
     signed_request,
 )
 
@@ -239,11 +238,14 @@ async function refresh() {
       $('positions').innerHTML = openPositions.length ? openPositions.map(p => {
       const pending = p.pending_order;
       const pendingText = pending ? `<small class="pending-order">ORDER PENDING · ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
+      const manualClose = p.manual_close_order;
+      const manualCloseText = manualClose ? `<small class="pending-order">MAKER CLOSE PENDING · ${formatPrice(manualClose.limit_price)} USD</small>` : '';
       const pnlText = formatPnl(p.unrealized_pnl);
       const currentPriceText = p.mark_price == null ? 'Unavailable' : `${formatPrice(p.mark_price)} USD`;
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
       const closeColor = p.size > 0 ? 'close-long' : 'close-short';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade ${closeColor}" onclick="closeTrade('${p.symbol}')">Close trade</button></div><div class="open-trade-details">Running price (mark): ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Trailing SL: ${stopText}</div>${pendingText}</div>`;
+      const closeLabel = manualClose ? 'Cancel maker close' : 'Close trade';
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade ${closeColor}" onclick="closeTrade('${p.symbol}', ${Boolean(manualClose)})">${closeLabel}</button></div><div class="open-trade-details">Running price (mark): ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Trailing SL: ${stopText}</div>${pendingText}${manualCloseText}</div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -383,8 +385,11 @@ async function stopBot() {
   } catch (e) { alert('Could not reach the local dashboard. Check that it is running, then refresh this page.'); }
   refresh();
 }
-async function closeTrade(symbol) {
-  if (!confirm(`Close the ${symbol} position with a reduce-only market order? A market order may incur taker fees.`)) return;
+async function closeTrade(symbol, hasMakerClose) {
+  const prompt = hasMakerClose
+    ? `Cancel the pending ${symbol} maker close order?`
+    : `Place a reduce-only post-only maker limit close for ${symbol}? It may remain pending until filled; it will not switch to market.`;
+  if (!confirm(prompt)) return;
   try {
     const r = await fetch('/api/close-position', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol})});
     const d = await r.json();
@@ -829,8 +834,19 @@ def build_status_snapshot() -> dict[str, Any]:
                     orders = None
                     pending_order = None
                 stop_loss = "unavailable" if orders is None else None
+                manual_close_order = None
                 if orders is not None:
                     for active_order in orders:
+                        client_order_id = str(active_order.get("client_order_id", ""))
+                        if client_order_id.startswith(f"manualclose-{symbol}-"):
+                            if position_size == 0:
+                                cancel_order(product_id, active_order)
+                            else:
+                                manual_close_order = {
+                                    "side": str(active_order.get("side", "")),
+                                    "remaining_lots": int(active_order.get("unfilled_size", active_order.get("size", 0))),
+                                    "limit_price": str(active_order.get("limit_price", "0")),
+                                }
                         bracket_sl = active_order.get("bracket_stop_loss_price")
                         stop_price = active_order.get("stop_price") if active_order.get("stop_order_type") == "stop_loss_order" else None
                         candidate = bracket_sl or stop_price
@@ -841,6 +857,7 @@ def build_status_snapshot() -> dict[str, Any]:
                 return {"symbol": symbol, "size": position_size,
                         "mark_price": mark_price,
                         "pending_order": pending_order,
+                        "manual_close_order": manual_close_order,
                         "unrealized_pnl": margin_position.get("unrealized_pnl"),
                         "stop_loss": stop_loss,
                         }
@@ -1136,7 +1153,7 @@ def stop():
 
 @app.post("/api/close-position")
 def close_position():
-    """Close one live position with a reduce-only market order on explicit request."""
+    """Place or cancel an explicit reduce-only post-only maker close order."""
     if not LIVE_TRADING or not API_KEY or not API_SECRET:
         return jsonify(error="Live Delta trading is not configured."), 409
     body = request.get_json(silent=True) or {}
@@ -1145,23 +1162,30 @@ def close_position():
         return jsonify(error="Choose a supported trading segment."), 400
     try:
         product_id = get_product_id(symbol)
+        all_orders = get_open_orders(product_id)
+        manual_order = next((order for order in all_orders
+                             if str(order.get("client_order_id", "")).startswith(f"manualclose-{symbol}-")), None)
+        if manual_order is not None:
+            cancel_order(product_id, manual_order)
+            return jsonify(ok=True, message=f"Pending {symbol} maker close cancelled.")
+
         position = get_position(product_id)
         if position == 0:
             return jsonify(ok=True, message=f"{symbol} is already flat.")
 
-        # Clear this bot's pending entry and protective stop before submitting the
-        # reduce-only close. User-created orders are left untouched.
+        # Cancel competing bot entry/exit limits but keep the protective stop
+        # active while the maker close waits to fill.
         for order in get_strategy_open_orders(product_id):
-            cancel_order(product_id, order)
-        for order in get_strategy_open_stops(product_id):
             cancel_order(product_id, order)
 
         position = get_position(product_id)
         if position == 0:
             return jsonify(ok=True, message=f"{symbol} position is already closed.")
         side = "sell" if position > 0 else "buy"
-        place_market_order(symbol, abs(position), side, reduce_only=True)
-        return jsonify(ok=True, message=f"Reduce-only market close submitted for {symbol}.")
+        limit_price = place_post_only_limit_order(
+            symbol, abs(position), side, reduce_only=True, client_order_prefix="manualclose"
+        )
+        return jsonify(ok=True, message=f"Reduce-only maker close placed for {symbol} at {limit_price} USD. It will remain pending until filled.")
     except Exception as exc:
         log.exception("Manual close failed for %s", symbol)
         return jsonify(error=f"Could not close {symbol}: {exc}"), 502
