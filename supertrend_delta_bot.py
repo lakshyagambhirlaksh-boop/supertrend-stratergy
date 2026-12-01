@@ -38,6 +38,9 @@ SUPPORTED_TIMEFRAMES = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800,
 TIMEFRAME = os.getenv("TIMEFRAME", "1m").strip().lower()
 EMA_FAST_LENGTH = 9
 EMA_SLOW_LENGTH = 21
+RSI_LENGTH = 14
+RSI_LONG_TARGET = 75.0
+RSI_SHORT_TARGET = 25.0
 CANDLE_LIMIT = 500
 # Check pending maker orders every 2 seconds, reprice five times, then use the
 # market fallback only after 12 seconds if any remainder is still unfilled.
@@ -158,7 +161,7 @@ def get_mark_candles(symbol: str, timeframe: str | None = None) -> pd.DataFrame:
     # Delta timestamps candle opening time in Unix seconds. Only use bars whose
     # full selected candle interval has elapsed, avoiding intrabar signals.
     frame = frame[frame["time"].astype(int) + SUPPORTED_TIMEFRAMES[timeframe] <= now].copy()
-    if len(frame) < EMA_SLOW_LENGTH + 2:
+    if len(frame) < max(EMA_SLOW_LENGTH, RSI_LENGTH) + 2:
         raise RuntimeError(f"Not enough completed candles for MARK:{symbol}")
     for column in ("high", "low", "close"):
         frame[column] = pd.to_numeric(frame[column], errors="raise")
@@ -176,7 +179,18 @@ def add_ema(frame: pd.DataFrame) -> pd.DataFrame:
         span=EMA_SLOW_LENGTH, adjust=False, min_periods=EMA_SLOW_LENGTH
     ).mean()
     result["direction"] = result["ema_fast"].gt(result["ema_slow"]).map({True: 1, False: -1})
-    return result.dropna(subset=["direction", "ema_fast", "ema_slow"]).reset_index(drop=True)
+    change = close.diff()
+    average_gain = change.clip(lower=0).ewm(
+        alpha=1 / RSI_LENGTH, adjust=False, min_periods=RSI_LENGTH
+    ).mean()
+    average_loss = -change.clip(upper=0).ewm(
+        alpha=1 / RSI_LENGTH, adjust=False, min_periods=RSI_LENGTH
+    ).mean()
+    relative_strength = average_gain / average_loss
+    result["rsi"] = 100 - 100 / (1 + relative_strength)
+    result.loc[(average_loss == 0) & (average_gain > 0), "rsi"] = 100
+    result.loc[(average_loss == 0) & (average_gain == 0), "rsi"] = 50
+    return result.dropna(subset=["direction", "ema_fast", "ema_slow", "rsi"]).reset_index(drop=True)
 
 
 def signed_request(method: str, path: str, params: dict[str, Any] | None = None,
@@ -466,9 +480,9 @@ def market_fallback_for_reversal(
 
 
 def reconcile_position(
-    contract: Contract, product_id: int, direction: int
+    contract: Contract, product_id: int, direction: int, rsi: float
 ) -> None:
-    """Reconcile positions; submit close/open limits together on a trend reversal."""
+    """Manage EMA reversals and RSI take-profit exits for this contract."""
     desired_sign = 1 if direction == 1 else -1
     current = get_position(product_id) if LIVE_TRADING else PAPER_POSITIONS.get(contract.symbol, 0)
     previous = LAST_KNOWN_POSITIONS.setdefault(contract.symbol, current)
@@ -539,6 +553,39 @@ def reconcile_position(
             log_trade_event(f"{instrument} {position_side} order pending alongside close because EMA turned {trend}")
         if not LIVE_TRADING:
             PAPER_POSITIONS[contract.symbol] = desired_sign * contract.size
+        return
+
+    target_close_side = "sell" if current_sign > 0 else "buy"
+    pending_target_close = next((order for order in existing_orders
+                                 if current_sign != 0
+                                 and order.get("side") == target_close_side
+                                 and bool(order.get("reduce_only"))), None)
+    long_target_hit = current_sign > 0 and rsi >= RSI_LONG_TARGET
+    short_target_hit = current_sign < 0 and rsi <= RSI_SHORT_TARGET
+    if pending_target_close is not None or long_target_hit or short_target_hit:
+        for order in existing_orders:
+            if pending_target_close is None or order.get("id") != pending_target_close.get("id"):
+                cancel_order(product_id, order)
+        if pending_target_close is not None:
+            manage_pending_maker_order(contract, product_id, direction, pending_target_close)
+        else:
+            side = "sell" if current_sign > 0 else "buy"
+            reason = f"RSI {rsi:.1f} reached {RSI_LONG_TARGET:.0f}" if current_sign > 0 else f"RSI {rsi:.1f} reached {RSI_SHORT_TARGET:.0f}"
+            log.info("%s %s; submitting reduce-only RSI target close", contract.symbol, reason)
+            place_post_only_limit_order(contract.symbol, abs(current), side, reduce_only=True)
+            log_trade_event(f"{contract.symbol.removesuffix('USD')} position closing: {reason}")
+            if not LIVE_TRADING:
+                PAPER_POSITIONS[contract.symbol] = 0
+        return
+
+    # After an RSI target closes a trade, avoid reopening while the RSI remains
+    # in that target zone. Entries can resume once RSI moves back inside it.
+    if current_sign == 0 and (
+        (direction == 1 and rsi >= RSI_LONG_TARGET)
+        or (direction == -1 and rsi <= RSI_SHORT_TARGET)
+    ):
+        for order in existing_orders:
+            cancel_order(product_id, order)
         return
 
     fully_aligned = current_sign == desired_sign and abs(current) >= contract.size
@@ -650,7 +697,7 @@ def main() -> None:
                 # Reconcile each poll so maker orders are checked on a short
                 # cadence; only emit the candle summary once per completed bar.
                 reconcile_position(contract, product_ids[contract.symbol],
-                                   int(latest["direction"]))
+                                   int(latest["direction"]), float(latest["rsi"]))
                 had_error = contract.symbol in retry_delay
                 retry_delay.pop(contract.symbol, None)
                 retry_after.pop(contract.symbol, None)
@@ -658,8 +705,8 @@ def main() -> None:
                     report_status("OK", f"Recovered; monitoring {contract.symbol}")
                 if last_processed.get(contract.symbol) != candle_time:
                     last_processed[contract.symbol] = candle_time
-                    log.info("%s close=%s ema9=%s ema21=%s -> %s", contract.symbol,
-                             latest["close"], latest["ema_fast"], latest["ema_slow"],
+                    log.info("%s close=%s ema9=%s ema21=%s rsi14=%s -> %s", contract.symbol,
+                             latest["close"], latest["ema_fast"], latest["ema_slow"], latest["rsi"],
                              "LONG (green)" if int(latest["direction"]) == 1 else "SHORT (red)")
             except Exception as exc:
                 log.exception("Problem processing %s", contract.symbol)
