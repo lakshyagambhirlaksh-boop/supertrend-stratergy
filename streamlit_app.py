@@ -143,6 +143,10 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
         for symbol, product_id in products.items():
             position = bot.get_position(product_id)
             api_authenticated = True
+            try:
+                mark_price = bot.get_mark_price(symbol) if position else None
+            except Exception:
+                mark_price = None
             orders_data = bot.signed_request("GET", "/v2/orders", {
                 "product_ids": product_id, "states": "open,pending",
             })
@@ -155,6 +159,7 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
             rows.append({
                 "symbol": symbol,
                 "position": position,
+                "mark_price": mark_price,
                 "pnl": margined.get(symbol, {}).get("unrealized_pnl"),
                 "stop": stop_loss,
                 "pending": pending,
@@ -332,8 +337,9 @@ def run() -> None:
                     side = "LONG" if row["position"] > 0 else "SHORT"
                     st.markdown(f"<div class='open-trade-title'>{row['symbol']} &middot; {side} &middot; {abs(row['position'])} lots</div>", unsafe_allow_html=True)
                     pnl_text = str(row["pnl"]) if row["pnl"] is not None else "N/A"
+                    mark_price_text = f"{float(row['mark_price']):.2f} USD" if row.get("mark_price") is not None else "Unavailable"
                     delta_stop_text = f"{float(row['stop']):.2f}" if row["stop"] else "Not set"
-                    st.markdown(f"<div class='open-trade-detail'>Running P&amp;L: {pnl_text}<br>Trailing SL: {delta_stop_text}</div>", unsafe_allow_html=True)
+                    st.markdown(f"<div class='open-trade-detail'>Current mark price: {mark_price_text}<br>Running P&amp;L: {pnl_text}<br>Trailing SL: {delta_stop_text}</div>", unsafe_allow_html=True)
                     pending = row["pending"]
                     if pending:
                         st.caption(f"Pending: {pending.get('side', '').upper()} | {pending.get('unfilled_size', pending.get('size', 0))} lots | limit {pending.get('limit_price', 'N/A')}")

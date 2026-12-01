@@ -32,6 +32,7 @@ from supertrend_delta_bot import (  # noqa: E402
     cancel_order,
     get_position,
     get_product_id,
+    get_mark_price,
     get_strategy_open_orders,
     get_strategy_open_stops,
     place_market_order,
@@ -237,8 +238,9 @@ async function refresh() {
       const pending = p.pending_order;
       const pendingText = pending ? `<small class="pending-order">ORDER PENDING · ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
       const pnlText = formatPnl(p.unrealized_pnl);
+      const currentPriceText = p.mark_price == null ? 'Unavailable' : `${formatPrice(p.mark_price)} USD`;
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade" onclick="closeTrade('${p.symbol}')">Close trade</button></div><div class="open-trade-details">Running P&amp;L: ${pnlText}<br>Trailing SL: ${stopText}</div>${pendingText}</div>`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade" onclick="closeTrade('${p.symbol}')">Close trade</button></div><div class="open-trade-details">Current mark price: ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Trailing SL: ${stopText}</div>${pendingText}</div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -808,6 +810,10 @@ def build_status_snapshot() -> dict[str, Any]:
                 product_id = product_ids[symbol]
                 position_size = get_position(product_id)
                 try:
+                    mark_price = get_mark_price(symbol) if position_size else None
+                except Exception:
+                    mark_price = None
+                try:
                     orders = get_open_orders(product_id)
                     bot_orders = [o for o in orders if str(o.get("client_order_id", "")).startswith("stbot-")]
                     order = bot_orders[0] if bot_orders else None
@@ -830,6 +836,7 @@ def build_status_snapshot() -> dict[str, Any]:
                             break
                 margin_position = margined.get(symbol, {})
                 return {"symbol": symbol, "size": position_size,
+                        "mark_price": mark_price,
                         "pending_order": pending_order,
                         "unrealized_pnl": margin_position.get("unrealized_pnl"),
                         "stop_loss": stop_loss,
