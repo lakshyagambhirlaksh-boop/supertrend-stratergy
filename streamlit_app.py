@@ -176,6 +176,26 @@ def _live_data() -> tuple[list[dict[str, Any]], str | None, str | None, bool]:
     return rows, error, delta_ip, api_authenticated
 
 
+def _close_position(symbol: str) -> str:
+    """Cancel this bot's pending orders and submit a reduce-only market close."""
+    if not bot.LIVE_TRADING or not bot.API_KEY or not bot.API_SECRET:
+        raise RuntimeError("Live Delta trading is not configured.")
+    product_id = bot.get_product_id(symbol)
+    position = bot.get_position(product_id)
+    if position == 0:
+        return f"{symbol} is already flat."
+    for order in bot.get_strategy_open_orders(product_id):
+        bot.cancel_order(product_id, order)
+    for order in bot.get_strategy_open_stops(product_id):
+        bot.cancel_order(product_id, order)
+    position = bot.get_position(product_id)
+    if position == 0:
+        return f"{symbol} position is already closed."
+    side = "sell" if position > 0 else "buy"
+    bot.place_market_order(symbol, abs(position), side, reduce_only=True)
+    return f"Reduce-only market close submitted for {symbol}."
+
+
 @st.cache_data(ttl=10, show_spinner=False)
 def _public_egress_ips() -> tuple[str, str]:
     services = {
@@ -215,6 +235,8 @@ def run() -> None:
     div.stButton > button { background: #008b69; color: white; border: 0; font-weight: 700; }
     div.stButton > button:hover { background: #007454; color: white; }
     div.stButton > button:disabled { background: #df9cb7; color: white; }
+    .open-trade-title { font-size: 1.2rem; font-weight: 750; color: #583247; }
+    .open-trade-detail { font-size: 1.05rem; line-height: 1.6; color: #79556a; }
     </style>
     """, unsafe_allow_html=True)
 
@@ -310,18 +332,32 @@ def run() -> None:
             if not open_rows and not error:
                 st.info("No open strategy trades.")
             for row in open_rows:
-                cols = st.columns([1.2, 1, 1.4, 1.8])
-                side = "LONG" if row["position"] > 0 else "SHORT"
-                cols[0].markdown(f"**{row['symbol']} · {side} · {abs(row['position'])} lots**")
-                pnl_text = str(row["pnl"]) if row["pnl"] is not None else "N/A"
-                ema60_text = f"{float(row['ema60']):.2f}" if row.get("ema60") is not None else "N/A"
-                delta_stop_text = f"{float(row['stop']):.2f}" if row["stop"] else f"Not set (EMA60 {ema60_text})"
-                cols[1].caption(f"Running P&L: {pnl_text}")
-                cols[2].caption(f"EMA 60 SL: {delta_stop_text}")
-                cols[3].caption("Stop order is active in Delta" if row["stop"] else "Delta stop order not set")
-                pending = row["pending"]
-                if pending:
-                    st.caption(f"{row['symbol']} pending: {pending.get('side', '').upper()} | {pending.get('unfilled_size', pending.get('size', 0))} lots | limit {pending.get('limit_price', 'N/A')}")
+                with st.container(border=True):
+                    side = "LONG" if row["position"] > 0 else "SHORT"
+                    st.markdown(f"<div class='open-trade-title'>{row['symbol']} &middot; {side} &middot; {abs(row['position'])} lots</div>", unsafe_allow_html=True)
+                    pnl_text = str(row["pnl"]) if row["pnl"] is not None else "N/A"
+                    ema60_text = f"{float(row['ema60']):.2f}" if row.get("ema60") is not None else "N/A"
+                    delta_stop_text = f"{float(row['stop']):.2f}" if row["stop"] else f"Not set (EMA60 {ema60_text})"
+                    st.markdown(f"<div class='open-trade-detail'>Running P&amp;L: {pnl_text}<br>EMA 60 SL: {delta_stop_text}<br>{'Stop order is active in Delta' if row['stop'] else 'Delta stop order not set'}</div>", unsafe_allow_html=True)
+                    pending = row["pending"]
+                    if pending:
+                        st.caption(f"Pending: {pending.get('side', '').upper()} | {pending.get('unfilled_size', pending.get('size', 0))} lots | limit {pending.get('limit_price', 'N/A')}")
+                    symbol = row["symbol"]
+                    if st.button("Close trade", key=f"close_trade_{symbol}"):
+                        st.session_state["confirm_close_symbol"] = symbol
+                        st.rerun()
+                    if st.session_state.get("confirm_close_symbol") == symbol:
+                        st.warning("This submits a reduce-only market order and may incur taker fees.")
+                        confirm_col, cancel_col = st.columns(2)
+                        if confirm_col.button("Confirm market close", key=f"confirm_close_{symbol}", type="primary"):
+                            try:
+                                st.success(_close_position(symbol))
+                                st.session_state.pop("confirm_close_symbol", None)
+                            except Exception as exc:
+                                st.error(str(exc))
+                        if cancel_col.button("Cancel", key=f"cancel_close_{symbol}"):
+                            st.session_state.pop("confirm_close_symbol", None)
+                            st.rerun()
 
     with st.container(border=True):
         st.subheader("Recent bot activity")

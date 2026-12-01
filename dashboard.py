@@ -30,9 +30,13 @@ from supertrend_delta_bot import (  # noqa: E402
     LIVE_TRADING,
     SUPPORTED_TIMEFRAMES,
     add_ema,
+    cancel_order,
     get_mark_candles,
     get_position,
     get_product_id,
+    get_strategy_open_orders,
+    get_strategy_open_stops,
+    place_market_order,
     signed_request,
 )
 
@@ -75,7 +79,7 @@ ip_lock = threading.Lock()
 product_id_cache: dict[str, int] = {}
 product_id_cache_lock = threading.Lock()
 ema60_cache_lock = threading.Lock()
-ema60_cache: dict[tuple[str, str], tuple[int, float]] = {}
+ema60_cache: dict[tuple[str, str], tuple[int, float, int]] = {}
 status_snapshot_lock = threading.Lock()
 status_snapshot: dict[str, Any] | None = None
 trade_activity_lock = threading.Lock()
@@ -100,20 +104,21 @@ def get_dashboard_product_ids(symbols: tuple[str, ...]) -> dict[str, int]:
         return {symbol: product_id_cache[symbol] for symbol in symbols}
 
 
-def get_ema60_reference(symbol: str, timeframe: str) -> float:
-    """Return the latest completed EMA 60 on the selected timeframe."""
+def get_ema60_reference(symbol: str, timeframe: str) -> tuple[float, int]:
+    """Return the latest completed EMA 60 value and EMA 9/21 direction."""
     seconds = SUPPORTED_TIMEFRAMES[timeframe]
     bar = int(time.time()) // seconds
     key = (symbol, timeframe)
     with ema60_cache_lock:
         cached = ema60_cache.get(key)
         if cached and cached[0] == bar:
-            return cached[1]
+            return cached[1], cached[2]
     candles = add_ema(get_mark_candles(symbol, timeframe))
     value = float(candles.iloc[-1]["ema_stop"])
+    direction = int(candles.iloc[-1]["direction"])
     with ema60_cache_lock:
-        ema60_cache[key] = (bar, value)
-    return value
+        ema60_cache[key] = (bar, value, direction)
+    return value, direction
 
 
 PAGE = r'''<!doctype html>
@@ -131,8 +136,10 @@ PAGE = r'''<!doctype html>
     .api-badge .connection-value { font-size:15px; margin-top:0; }
     .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; } .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:20px; }
     .wide { grid-column:1/-1; } .label { color:var(--muted); font-size:13px; } .state { font-size:20px; font-weight:700; margin-top:5px; } .on { color:var(--green); } .off { color:var(--muted); } .error { color:var(--red); }
-    .positions-card { padding:14px 18px; } .positions-card .trade-row { padding:7px 0; }
-    .position-main { display:flex; flex-direction:column; gap:2px; } .market-price { color:var(--muted); font-size:12px; } .risk-detail { color:var(--muted); font-size:12px; }
+    .positions-card { padding:14px 18px; } .positions-card .open-trade-card { margin-top:10px; padding:14px 16px; border:1px solid var(--line); border-radius:12px; background:#fff9fc; }
+    .open-trade-head { display:flex; align-items:center; justify-content:space-between; gap:12px; } .open-trade-title { font-size:18px; font-weight:750; }
+    .open-trade-details { margin-top:7px; color:var(--muted); font-size:15px; } .close-trade { background:#c62848; border-color:#c62848; color:#fff; padding:8px 14px; font-size:15px; }
+    .position-main { display:flex; flex-direction:column; gap:2px; } .risk-detail { color:var(--muted); font-size:14px; }
     .connection-card { grid-column:1/-1; } .connection-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; margin-top:12px; }
     .connection-value { font-weight:750; font-size:18px; margin-top:4px; overflow-wrap:anywhere; }
     .pending-order { color:#8b5a00; font-size:12px; font-weight:700; }
@@ -256,7 +263,7 @@ async function refresh() {
       const stopText = p.stop_loss && p.stop_loss !== 'unavailable'
         ? `${formatPrice(p.stop_loss)} USD`
         : `Not set · EMA60 ${ema60Level}`;
-      return `<div class="trade-row"><span class="position-main"><b>${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</b><small class="risk-detail">Running P&amp;L: ${pnlText} | EMA 60 SL: ${stopText}</small>${pendingText}</span></div>`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade" onclick="closeTrade('${p.symbol}')">Close trade</button></div><div class="open-trade-details">Running P&amp;L: ${pnlText}<br>EMA 60 SL: ${stopText}</div>${pendingText}</div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -395,6 +402,18 @@ async function stopBot() {
     if (!r.ok) alert(d.error || 'Could not stop strategy.');
   } catch (e) { alert('Could not reach the local dashboard. Check that it is running, then refresh this page.'); }
   refresh();
+}
+async function closeTrade(symbol) {
+  if (!confirm(`Close the ${symbol} position with a reduce-only market order? A market order may incur taker fees.`)) return;
+  try {
+    const r = await fetch('/api/close-position', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol})});
+    const d = await r.json();
+    if (!r.ok) { alert(d.error || 'Could not close position.'); return; }
+    alert(d.message || `${symbol} close order submitted.`);
+    refresh();
+  } catch (e) {
+    alert('Could not reach the dashboard to close this trade.');
+  }
 }
 async function rememberTimeframe() {
   await saveSettings();
@@ -815,9 +834,10 @@ def build_status_snapshot() -> dict[str, Any]:
                 product_id = product_ids[symbol]
                 position_size = get_position(product_id)
                 try:
-                    ema60_level = get_ema60_reference(symbol, strategy_timeframe)
+                    ema60_level, ema_direction = get_ema60_reference(symbol, strategy_timeframe)
                 except Exception:
                     ema60_level = None
+                    ema_direction = None
                 try:
                     orders = get_open_orders(product_id)
                     bot_orders = [o for o in orders if str(o.get("client_order_id", "")).startswith("stbot-")]
@@ -844,6 +864,7 @@ def build_status_snapshot() -> dict[str, Any]:
                         "pending_order": pending_order,
                         "unrealized_pnl": margin_position.get("unrealized_pnl"),
                         "ema60_level": ema60_level,
+                        "ema_direction": ema_direction,
                         "stop_loss": stop_loss,
                         }
 
@@ -1134,6 +1155,39 @@ def stop():
         daemon=True,
     ).start()
     return jsonify(ok=True, stopping=True, positions_left_open=True)
+
+
+@app.post("/api/close-position")
+def close_position():
+    """Close one live position with a reduce-only market order on explicit request."""
+    if not LIVE_TRADING or not API_KEY or not API_SECRET:
+        return jsonify(error="Live Delta trading is not configured."), 409
+    body = request.get_json(silent=True) or {}
+    symbol = str(body.get("symbol", "")).strip().upper()
+    if symbol not in SUPPORTED_SYMBOLS:
+        return jsonify(error="Choose a supported trading segment."), 400
+    try:
+        product_id = get_product_id(symbol)
+        position = get_position(product_id)
+        if position == 0:
+            return jsonify(ok=True, message=f"{symbol} is already flat.")
+
+        # Clear this bot's pending entry and EMA60 stop before submitting the
+        # reduce-only close. User-created orders are left untouched.
+        for order in get_strategy_open_orders(product_id):
+            cancel_order(product_id, order)
+        for order in get_strategy_open_stops(product_id):
+            cancel_order(product_id, order)
+
+        position = get_position(product_id)
+        if position == 0:
+            return jsonify(ok=True, message=f"{symbol} position is already closed.")
+        side = "sell" if position > 0 else "buy"
+        place_market_order(symbol, abs(position), side, reduce_only=True)
+        return jsonify(ok=True, message=f"Reduce-only market close submitted for {symbol}.")
+    except Exception as exc:
+        log.exception("Manual close failed for %s", symbol)
+        return jsonify(error=f"Could not close {symbol}: {exc}"), 502
 
 
 def finish_stop(process: subprocess.Popen[str] | None, pid: int | None) -> None:
