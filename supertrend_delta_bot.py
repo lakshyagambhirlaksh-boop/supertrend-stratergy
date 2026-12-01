@@ -44,6 +44,7 @@ RSI_LENGTH = 14
 RSI_LONG_TARGET = 75.0
 RSI_SHORT_TARGET = 25.0
 STOP_LOOKBACK_CANDLES = 20
+TRAIL_STATE_PATH = Path(__file__).with_name(".strategy_trailing_stops.json")
 EXIT_COOLDOWN_SECONDS = 5 * 60
 EXIT_COOLDOWN_FILE = Path(__file__).with_name(".strategy_exit_cooldowns.json")
 CANDLE_LIMIT = 500
@@ -64,6 +65,12 @@ except (OSError, json.JSONDecodeError):
     pass
 ORDER_REPRICE_ATTEMPTS: dict[str, int] = {}
 ORDER_KEYS_BY_SYMBOL: dict[str, set[str]] = {}
+TRAIL_STATE_LOCK = threading.Lock()
+try:
+    loaded_trail_state = json.loads(TRAIL_STATE_PATH.read_text(encoding="utf-8"))
+    TRAIL_STATE: dict[str, dict[str, float | int]] = loaded_trail_state if isinstance(loaded_trail_state, dict) else {}
+except (OSError, json.JSONDecodeError):
+    TRAIL_STATE = {}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -240,9 +247,25 @@ def signed_request(method: str, path: str, params: dict[str, Any] | None = None,
 
 
 def get_position(product_id: int) -> int:
+    return get_position_details(product_id)[0]
+
+
+def get_position_details(product_id: int) -> tuple[int, float | None]:
     data = signed_request("GET", "/v2/positions", {"product_id": product_id})
     position = data.get("result") or {}
-    return int(position.get("size", 0))
+    size = int(position.get("size", 0))
+    entry_value = position.get("entry_price")
+    entry_price = float(entry_value) if size and entry_value not in (None, "") else None
+    return size, entry_price
+
+
+def get_mark_price(symbol: str) -> float:
+    response = SESSION.get(f"{API_BASE}/v2/tickers/{symbol}", timeout=10)
+    ticker = _check_response(response).get("result") or {}
+    value = ticker.get("mark_price")
+    if value in (None, ""):
+        raise RuntimeError(f"Delta did not return a mark price for {symbol}")
+    return float(value)
 
 
 def get_product_id(symbol: str) -> int:
@@ -337,16 +360,34 @@ def place_rolling_candle_stop(contract: Contract, product_id: int, position: int
                 result.get("id"), contract.symbol, side, abs(position), price)
 
 
-def sync_rolling_candle_stop(contract: Contract, product_id: int, position: int,
-                             level: float) -> None:
-    """Keep the reduce-only Delta stop at the last 20 completed candles' extreme."""
+def save_trailing_state_locked() -> None:
+    temporary_path = TRAIL_STATE_PATH.with_suffix(".tmp")
+    temporary_path.write_text(json.dumps(TRAIL_STATE), encoding="utf-8")
+    temporary_path.replace(TRAIL_STATE_PATH)
+
+
+def sync_rolling_candle_stop(
+    contract: Contract,
+    product_id: int,
+    position: int,
+    initial_level: float,
+    entry_price: float | None,
+    mark_price: float | None,
+) -> None:
+    """Set initial risk from the 20-candle extreme, then trail by that distance."""
     if not LIVE_TRADING:
         return
     stops = get_strategy_open_stops(product_id)
     if position == 0:
         for order in stops:
             cancel_order(product_id, order)
+        with TRAIL_STATE_LOCK:
+            if TRAIL_STATE.pop(contract.symbol, None) is not None:
+                save_trailing_state_locked()
         return
+
+    if entry_price is None:
+        raise RuntimeError(f"Delta did not return an entry price for open {contract.symbol} position")
 
     expected_side = "sell" if position > 0 else "buy"
     matching = [order for order in stops
@@ -356,14 +397,60 @@ def sync_rolling_candle_stop(contract: Contract, product_id: int, position: int,
         if keep is None or order.get("id") != keep.get("id"):
             cancel_order(product_id, order)
 
-    desired_price = rolling_candle_stop_price(contract.symbol, position, level)
+    tick = float(get_product_tick_size(contract.symbol))
+    sign = 1 if position > 0 else -1
+    with TRAIL_STATE_LOCK:
+        state = TRAIL_STATE.get(contract.symbol)
+        if state is None or int(state.get("sign", 0)) != sign:
+            distance = abs(entry_price - initial_level)
+            if distance < tick:
+                distance = tick
+            observed_price = mark_price if mark_price is not None else entry_price
+            best_price = max(entry_price, observed_price) if position > 0 else min(entry_price, observed_price)
+            candidate = best_price - distance if position > 0 else best_price + distance
+            stop_price = max(initial_level, candidate) if position > 0 else min(initial_level, candidate)
+            # Preserve any already tighter active stop when rebuilding state
+            # after a restart or first deploying the trailing rule.
+            if keep is not None and keep.get("stop_price") not in (None, ""):
+                existing_stop = float(keep["stop_price"])
+                stop_price = max(stop_price, existing_stop) if position > 0 else min(stop_price, existing_stop)
+            state = {"sign": sign, "distance": distance, "best_price": best_price, "stop_price": stop_price}
+        else:
+            distance = float(state["distance"])
+            prior_best = float(state["best_price"])
+            observed_price = mark_price if mark_price is not None else prior_best
+            best_price = max(prior_best, observed_price) if position > 0 else min(prior_best, observed_price)
+            prior_stop = float(state["stop_price"])
+            if keep is not None and keep.get("stop_price") not in (None, ""):
+                existing_stop = float(keep["stop_price"])
+                prior_stop = max(prior_stop, existing_stop) if position > 0 else min(prior_stop, existing_stop)
+            candidate = best_price - distance if position > 0 else best_price + distance
+            stop_price = max(prior_stop, candidate) if position > 0 else min(prior_stop, candidate)
+
+        desired_price = rolling_candle_stop_price(contract.symbol, position, stop_price)
+        stored_stop_price = float(desired_price)
+        state_changed = (
+            state.get("best_price") != best_price
+            or state.get("stop_price") != stored_stop_price
+            or state.get("distance") != distance
+            or state.get("sign") != sign
+        )
+        state.update(sign=sign, distance=distance, best_price=best_price, stop_price=stored_stop_price)
+        TRAIL_STATE[contract.symbol] = state
+        if state_changed:
+            save_trailing_state_locked()
+
     if keep is None:
         place_rolling_candle_stop(contract, product_id, position, desired_price)
         return
 
     current_price = str(keep.get("stop_price", ""))
     current_size = int(keep.get("size", keep.get("unfilled_size", 0)) or 0)
-    if current_price != desired_price or current_size != abs(position):
+    try:
+        price_changed = Decimal(current_price) != Decimal(desired_price)
+    except Exception:
+        price_changed = current_price != desired_price
+    if price_changed or current_size != abs(position):
         signed_request("PUT", "/v2/orders", body_obj={
             "id": keep["id"],
             "product_id": product_id,
@@ -594,9 +681,23 @@ def reconcile_position(
 ) -> None:
     """Manage EMA reversals and RSI take-profit exits for this contract."""
     desired_sign = 1 if direction == 1 else -1
-    current = get_position(product_id) if LIVE_TRADING else PAPER_POSITIONS.get(contract.symbol, 0)
+    if LIVE_TRADING:
+        current, entry_price = get_position_details(product_id)
+        if current:
+            try:
+                mark_price = get_mark_price(contract.symbol)
+            except Exception as exc:
+                mark_price = None
+                log.warning("Could not read mark price to update %s trailing stop; keeping the last stop: %s",
+                            contract.symbol, exc)
+        else:
+            mark_price = None
+    else:
+        current = PAPER_POSITIONS.get(contract.symbol, 0)
+        entry_price = None
+        mark_price = None
     stop_level = long_stop_level if current >= 0 else short_stop_level
-    sync_rolling_candle_stop(contract, product_id, current, stop_level)
+    sync_rolling_candle_stop(contract, product_id, current, stop_level, entry_price, mark_price)
     previous = LAST_KNOWN_POSITIONS.setdefault(contract.symbol, current)
     if current != previous:
         instrument = contract.symbol.removesuffix("USD")

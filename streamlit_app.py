@@ -242,7 +242,7 @@ def run() -> None:
     title_col, api_col = st.columns([4, 1])
     with title_col:
         st.title("Delta EMA 9/21 Strategy")
-        st.caption("ETHUSD / SOLUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | EMA 9/21 crossover | rolling 20-candle stop | RSI(14) targets 75/25")
+        st.caption("ETHUSD / SOLUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | EMA 9/21 crossover | 20-candle initial stop with fixed-distance trailing | RSI(14) targets 75/25")
     with api_col:
         if api_authenticated:
             label, color = "CONNECTED", "#008b69"
@@ -333,7 +333,7 @@ def run() -> None:
                     st.markdown(f"<div class='open-trade-title'>{row['symbol']} &middot; {side} &middot; {abs(row['position'])} lots</div>", unsafe_allow_html=True)
                     pnl_text = str(row["pnl"]) if row["pnl"] is not None else "N/A"
                     delta_stop_text = f"{float(row['stop']):.2f}" if row["stop"] else "Not set"
-                    st.markdown(f"<div class='open-trade-detail'>Running P&amp;L: {pnl_text}<br>20-candle SL: {delta_stop_text}</div>", unsafe_allow_html=True)
+                    st.markdown(f"<div class='open-trade-detail'>Running P&amp;L: {pnl_text}<br>Trailing SL: {delta_stop_text}</div>", unsafe_allow_html=True)
                     pending = row["pending"]
                     if pending:
                         st.caption(f"Pending: {pending.get('side', '').upper()} | {pending.get('unfilled_size', pending.get('size', 0))} lots | limit {pending.get('limit_price', 'N/A')}")

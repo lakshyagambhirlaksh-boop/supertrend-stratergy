@@ -8,5 +8,7 @@ dashboard.log
 *.pid
 .strategy_exit_cooldowns.json
 .strategy_exit_cooldowns.tmp
+.strategy_trailing_stops.json
+.strategy_trailing_stops.tmp
 .venv/
 venv/

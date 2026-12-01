@@ -28,7 +28,7 @@ python .\dashboard.py
 
 Open `http://127.0.0.1:8765`. The dashboard is bound to localhost by default. For VPS access, use an SSH tunnel rather than exposing the unauthenticated control page publicly.
 
-For an open long, the bot places a separate reduce-only stop-market order at the lowest low of the last 20 completed candles. For an open short, it uses the highest high of those candles. It updates the stop as each new candle closes on the selected timeframe. After a target or stop exit, that segment waits for an EMA crossover or five minutes, whichever comes first, before entering again.
+For an open long, the bot starts with a separate reduce-only stop-market order at the lowest low of the last 20 completed candles. For an open short, it starts at the highest high of those candles. The distance from entry to that initial stop becomes the trailing distance: as price moves favorably, the stop follows the best observed mark price by that same number of points and never loosens. Trailing state persists across bot restarts. After a target or stop exit, that segment waits for an EMA crossover or five minutes, whichever comes first, before entering again.
 
 The dashboard saves timeframe, segment selection, and shared lot size into `.env`. It retries temporary bot errors, but trading pauses while the exchange or API is unavailable.
 
