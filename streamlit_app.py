@@ -203,7 +203,7 @@ def _public_egress_ips() -> tuple[str, str]:
 
 
 def run() -> None:
-    st.set_page_config(page_title="Delta EMA", layout="wide")
+    st.set_page_config(page_title="Delta EMA 9/21 Strategy", layout="wide")
     st.markdown("""
     <style>
     .stApp { background: #f4c3dc; color: #62384f; }
@@ -226,8 +226,8 @@ def run() -> None:
 
     title_col, api_col = st.columns([4, 1])
     with title_col:
-        st.title("Delta EMA")
-        st.caption("ETHUSD / SOLUSD / BNBUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | EMA 9, 21 | Delta mark-price candles")
+        st.title("Delta EMA 9/21 Strategy")
+        st.caption("ETHUSD / SOLUSD / BNBUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | EMA 9/21 crossover | Delta mark-price candles")
     with api_col:
         if api_authenticated:
             label, color = "CONNECTED", "#008b69"

@@ -1,4 +1,4 @@
-# Delta EMA futures bot
+# Delta EMA 9/21 Strategy
 
 This bot trades Delta India perpetual futures using the **EMA 9/21 crossover** on completed mark-price candles. Choose `1m`, `3m`, `5m`, `15m`, `30m`, or `1h`.
 

@@ -123,7 +123,7 @@ PAGE = r'''<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Delta EMA</title>
+  <title>Delta EMA 9/21 Strategy</title>
   <style>
     :root { color-scheme: light; --bg:#f7c8df; --panel:#fff4f9; --line:#e7a9c7; --muted:#79556a; --text:#321d2b; --green:#08784f; --red:#c62848; --blue:#315fba; }
     * { box-sizing:border-box; } body { margin:0; font:15px/1.5 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--text); }
@@ -154,7 +154,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta EMA</h1><p class="sub">ETH, SOL, XRP, BNB, SNDKB, SOXL and MVLL perpetuals · EMA 9, 21 · mark-price candles</p></div>
+    <div><h1>Delta EMA 9/21 Strategy</h1><p class="sub">ETH, SOL, XRP, BNB, SNDKB, SOXL and MVLL perpetuals · EMA 9/21 crossover · mark-price candles</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checking…</div></div>
   </div>
   <div class="grid">
