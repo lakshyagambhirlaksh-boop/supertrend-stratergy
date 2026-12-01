@@ -6,7 +6,7 @@ This bot trades Delta India perpetual futures using the **EMA 9/21 crossover** o
 - When EMA 9 crosses below EMA 21, the bot closes/reverses to short.
 - Signals use completed candles, so the bot waits for the selected candle to close before acting.
 
-The dashboard offers ETHUSD, SOLUSD, XRPUSD, BNBUSD, SNDKBUSD, SOXLBUSD, and MVLLBUSD. **Select all** is on by default.
+The dashboard offers ETHUSD, SOLUSD, XRPUSD, BNBUSD, XAUTUSD, SNDKBUSD, SOXLBUSD, and MVLLBUSD. **Select all** is on by default.
 
 Set one shared `LOTS_PER_SEGMENT` value. That many contract lots are used for every selected instrument. Each product's contract size and exposure can differ.
 
