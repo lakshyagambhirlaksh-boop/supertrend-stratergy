@@ -643,14 +643,15 @@ def infer_trade_reason(symbol: str, event_epoch: float,
     instrument = symbol.removesuffix("USD").lower()
     fill_moment = datetime.fromtimestamp(event_epoch, TRADE_TIMEZONE)
     matches: list[tuple[float, str]] = []
+    maker_timeout_distance: float | None = None
     for clock, message in reason_events:
         if not message.lower().startswith(instrument + " "):
             continue
         lower_message = message.lower()
-        if "position closing: rsi" in lower_message:
+        if "maker order timed out" in lower_message or "order placed after the 12-second maker timeout" in lower_message:
+            reason = None
+        elif "position closing: rsi" in lower_message:
             reason = "RSI target reached"
-        elif "maker timeout" in lower_message or "after the 12-second maker timeout" in lower_message:
-            reason = "Maker order timed out"
         elif "ema turned green" in lower_message or "ema was green" in lower_message:
             reason = "EMA 9/21 turned green"
         elif "ema turned red" in lower_message or "ema was red" in lower_message:
@@ -664,9 +665,16 @@ def infer_trade_reason(symbol: str, event_epoch: float,
             day = (fill_moment + timedelta(days=day_offset)).date()
             event_moment = datetime.combine(day, event_time).replace(tzinfo=TRADE_TIMEZONE)
             distance = abs((event_moment - fill_moment).total_seconds())
-            if distance <= 180:
+            if distance <= 90 and reason is not None:
                 matches.append((distance, reason))
-    return min(matches, key=lambda item: item[0])[1] if matches else None
+            if distance <= 60 and reason is None:
+                maker_timeout_distance = distance if maker_timeout_distance is None else min(maker_timeout_distance, distance)
+    if matches:
+        trigger_reason = min(matches, key=lambda item: item[0])[1]
+        if maker_timeout_distance is not None:
+            return f"{trigger_reason}; maker order timed out"
+        return trigger_reason
+    return "Maker order timed out" if maker_timeout_distance is not None else None
 
 
 def summarize_fills(
@@ -803,14 +811,6 @@ def get_recent_trade_activity(product_ids: dict[str, int]) -> tuple[list[dict[st
                 client_id = str(order.get("client_order_id", "")).lower()
                 if client_id.startswith("manualclose-"):
                     order_reasons[order_id] = "Manual dashboard close"
-                elif client_id.startswith("stbot-r-"):
-                    order_reasons[order_id] = "RSI target reached"
-                elif client_id.startswith("stbot-c-"):
-                    order_reasons[order_id] = "EMA 9/21 direction changed"
-                elif client_id.startswith("stbot-m-"):
-                    order_reasons[order_id] = "Maker order timeout"
-                elif client_id.startswith("stbot-e-"):
-                    order_reasons[order_id] = "EMA 9/21 strategy signal"
                 elif client_id.startswith("stbot-"):
                     order_reasons[order_id] = "Reason not found in strategy log"
         except Exception:
