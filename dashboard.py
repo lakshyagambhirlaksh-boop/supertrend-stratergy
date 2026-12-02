@@ -617,13 +617,67 @@ def parse_fill_time(value: Any) -> tuple[float, str]:
         return 0.0, "—"
 
 
+def read_strategy_reason_events() -> list[tuple[str, str]]:
+    """Read recent structured bot events so legacy Delta orders still get reasons."""
+    try:
+        lines = LOG_PATH.read_text(encoding="utf-8", errors="replace").splitlines()[-5000:]
+    except OSError:
+        return []
+    events: list[tuple[str, str]] = []
+    for line in lines:
+        if "TRADE_EVENT|" not in line:
+            continue
+        try:
+            _, event = line.split("TRADE_EVENT|", 1)
+            clock, message = event.split("|", 1)
+            datetime.strptime(clock.strip(), "%H:%M:%S")
+            events.append((clock.strip(), message.strip()))
+        except ValueError:
+            continue
+    return events
+
+
+def infer_trade_reason(symbol: str, event_epoch: float,
+                       reason_events: list[tuple[str, str]]) -> str | None:
+    """Match a fill to the closest same-segment strategy event in its log."""
+    instrument = symbol.removesuffix("USD").lower()
+    fill_moment = datetime.fromtimestamp(event_epoch, TRADE_TIMEZONE)
+    matches: list[tuple[float, str]] = []
+    for clock, message in reason_events:
+        if not message.lower().startswith(instrument + " "):
+            continue
+        lower_message = message.lower()
+        if "position closing: rsi" in lower_message:
+            reason = "RSI target reached"
+        elif "maker timeout" in lower_message or "after the 12-second maker timeout" in lower_message:
+            reason = "Maker order timed out"
+        elif "ema turned green" in lower_message or "ema was green" in lower_message:
+            reason = "EMA 9/21 turned green"
+        elif "ema turned red" in lower_message or "ema was red" in lower_message:
+            reason = "EMA 9/21 turned red"
+        elif "reversed to" in lower_message or "closed because ema was" in lower_message:
+            reason = "Position reversed after EMA 9/21 changed direction"
+        else:
+            continue
+        event_time = datetime.strptime(clock, "%H:%M:%S").time()
+        for day_offset in (-1, 0, 1):
+            day = (fill_moment + timedelta(days=day_offset)).date()
+            event_moment = datetime.combine(day, event_time).replace(tzinfo=TRADE_TIMEZONE)
+            distance = abs((event_moment - fill_moment).total_seconds())
+            if distance <= 180:
+                matches.append((distance, reason))
+    return min(matches, key=lambda item: item[0])[1] if matches else None
+
+
 def summarize_fills(
     fills: list[dict[str, Any]], stop_order_ids: set[str] | None = None,
     order_reasons: dict[str, str] | None = None,
+    reason_events: list[tuple[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     """Turn Delta fills into entry/exit rows using the position snapshot on each fill."""
     stop_order_ids = stop_order_ids or set()
     order_reasons = order_reasons or {}
+    reason_events = reason_events or []
     ordered = sorted(fills, key=lambda fill: parse_fill_time(fill.get("created_at"))[0])
     states: dict[str, dict[str, Any]] = {}
     activity: list[dict[str, Any]] = []
@@ -636,8 +690,10 @@ def summarize_fills(
         reason = order_reasons.get(str(fill.get("order_id", "")))
         if is_stop_fill:
             reason = "20-candle trailing stop"
-        elif not reason:
-            reason = "Bot order (reason not recorded)" if str(fill.get("order_id", "")).startswith("stbot-") else "Reason unavailable (older order)"
+        elif not reason or reason == "Reason not found in strategy log":
+            reason = infer_trade_reason(symbol, parse_fill_time(fill.get("created_at"))[0], reason_events)
+            if not reason:
+                reason = "Reason not found in strategy log"
         try:
             fill_size = abs(int(float(fill.get("size", 0))))
             fill_price = float(fill.get("price"))
@@ -756,10 +812,13 @@ def get_recent_trade_activity(product_ids: dict[str, int]) -> tuple[list[dict[st
                 elif client_id.startswith("stbot-e-"):
                     order_reasons[order_id] = "EMA 9/21 strategy signal"
                 elif client_id.startswith("stbot-"):
-                    order_reasons[order_id] = "Bot order (reason not recorded)"
+                    order_reasons[order_id] = "Reason not found in strategy log"
         except Exception:
             log.exception("Could not read Delta order history to classify stop-loss fills")
-        rows = summarize_fills(payload.get("result", []), stop_order_ids, order_reasons)
+        rows = summarize_fills(
+            payload.get("result", []), stop_order_ids, order_reasons,
+            read_strategy_reason_events(),
+        )
         error = None
     except Exception as exc:
         rows, error = [], str(exc)
