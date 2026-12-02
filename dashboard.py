@@ -83,7 +83,7 @@ product_id_cache: dict[str, int] = {}
 product_id_cache_lock = threading.Lock()
 ema_values_lock = threading.Lock()
 ema_values_cache: dict[str, Any] = {"checked_at": 0.0, "key": None, "values": [], "error": None}
-EMA_VALUES_CACHE_SECONDS = 5
+EMA_VALUES_CACHE_SECONDS = 2
 status_snapshot_lock = threading.Lock()
 status_snapshot: dict[str, Any] | None = None
 trade_activity_lock = threading.Lock()
@@ -353,7 +353,7 @@ async function refresh() {
       : 'Unavailable';
     $('accountBalance').className = `connection-value ${hasInrBalance ? '' : 'error'}`;
     $('accountBalance').title = d.balance_error || 'Delta USD wallet balance converted at the fixed rate of ₹85 per USD.';
-    $('emaCaption').textContent = `Completed-candle values · ${d.ema_timeframe || d.timeframe || '1m'} · refreshed every 5 seconds`;
+    $('emaCaption').textContent = `Completed-candle values · ${d.ema_timeframe || d.timeframe || '1m'} · refreshed every 2 seconds`;
     const emaValues = d.ema_values || [];
     if (!emaValues.length) {
       $('emaValues').innerHTML = `<p class="note">${escapeHtml(d.ema_error || 'No EMA values available.')}</p>`;
