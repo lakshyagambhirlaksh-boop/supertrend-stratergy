@@ -311,13 +311,18 @@ async function refresh() {
     } else if (!tradeRows.length) {
       $('tradeActivity').innerHTML = '<p class="note">No Delta fills found for these segments yet.</p>';
     } else {
-      $('tradeActivity').innerHTML = `<table class="activity-table"><thead><tr><th>Time (IST)</th><th>Segment</th><th>Entry</th><th>Side</th><th>Entry price</th><th>Exit price</th><th>Realized P&amp;L</th></tr></thead><tbody>${tradeRows.map(t => {
+      $('tradeActivity').innerHTML = `<table class="activity-table"><thead><tr><th>Time (IST)</th><th>Segment</th><th>Entry</th><th>Side</th><th>Reason</th><th>Entry price</th><th>Exit price</th><th>Realized P&amp;L</th></tr></thead><tbody>${tradeRows.map(t => {
         const stopHit = String(t.event).includes('SL HIT');
         const isExit = stopHit || String(t.event).includes('EXIT') || String(t.event).includes('CLOSE');
         const side = String(t.event).includes('LONG') ? 'LONG' : String(t.event).includes('SHORT') ? 'SHORT' : '—';
         const pnl = t.realized_pnl === null || t.realized_pnl === undefined ? '—' : formatActivityPnl(t.realized_pnl, t.currency);
         return `<tr><td>${escapeHtml(t.time)}</td><td>${escapeHtml(t.symbol)}</td><td class="${isExit ? 'activity-exit' : 'activity-entry'}">${stopHit ? 'SL HIT' : isExit ? 'CLOSE' : 'OPEN'}</td><td>${side}</td><td>${t.entry_price == null ? '—' : formatPrice(t.entry_price)}</td><td>${t.exit_price == null ? '—' : formatPrice(t.exit_price)}</td><td>${escapeHtml(pnl)}</td></tr>`;
       }).join('')}</tbody></table>`;
+      $('tradeActivity').querySelectorAll('tbody tr').forEach((row, index) => {
+        const reasonCell = document.createElement('td');
+        reasonCell.textContent = tradeRows[index].reason || 'Reason unavailable';
+        row.insertBefore(reasonCell, row.children[4]);
+      });
     }
   } catch (e) { $('status').textContent = 'Dashboard connection error'; $('status').className='state error'; }
   finally { refreshing = false; }
@@ -613,10 +618,12 @@ def parse_fill_time(value: Any) -> tuple[float, str]:
 
 
 def summarize_fills(
-    fills: list[dict[str, Any]], stop_order_ids: set[str] | None = None
+    fills: list[dict[str, Any]], stop_order_ids: set[str] | None = None,
+    order_reasons: dict[str, str] | None = None,
 ) -> list[dict[str, Any]]:
     """Turn Delta fills into entry/exit rows using the position snapshot on each fill."""
     stop_order_ids = stop_order_ids or set()
+    order_reasons = order_reasons or {}
     ordered = sorted(fills, key=lambda fill: parse_fill_time(fill.get("created_at"))[0])
     states: dict[str, dict[str, Any]] = {}
     activity: list[dict[str, Any]] = []
@@ -626,6 +633,11 @@ def summarize_fills(
             continue
         side = str(fill.get("side", "")).lower()
         is_stop_fill = str(fill.get("order_id", "")) in stop_order_ids
+        reason = order_reasons.get(str(fill.get("order_id", "")))
+        if is_stop_fill:
+            reason = "20-candle trailing stop"
+        elif not reason:
+            reason = "Bot order (reason not recorded)" if str(fill.get("order_id", "")).startswith("stbot-") else "Reason unavailable (older order)"
         try:
             fill_size = abs(int(float(fill.get("size", 0))))
             fill_price = float(fill.get("price"))
@@ -669,6 +681,7 @@ def summarize_fills(
                 "sort_time": event_epoch,
                 "symbol": symbol,
                 "event": event,
+                "reason": reason,
                 "entry_price": entry,
                 "exit_price": exit_price,
                 "realized_pnl": pnl,
@@ -720,16 +733,33 @@ def get_recent_trade_activity(product_ids: dict[str, int]) -> tuple[list[dict[st
         }
         payload = signed_request("GET", "/v2/fills", params)
         stop_order_ids: set[str] = set()
+        order_reasons: dict[str, str] = {}
         try:
             history = signed_request("GET", "/v2/orders/history", params)
-            stop_order_ids = {
-                str(order.get("id"))
-                for order in history.get("result", [])
-                if order.get("id") is not None and order.get("stop_order_type") == "stop_loss_order"
-            }
+            for order in history.get("result", []):
+                order_id = order.get("id")
+                if order_id is None:
+                    continue
+                order_id = str(order_id)
+                if order.get("stop_order_type") == "stop_loss_order":
+                    stop_order_ids.add(order_id)
+                    continue
+                client_id = str(order.get("client_order_id", "")).lower()
+                if client_id.startswith("manualclose-"):
+                    order_reasons[order_id] = "Manual dashboard close"
+                elif client_id.startswith("stbot-r-"):
+                    order_reasons[order_id] = "RSI target reached"
+                elif client_id.startswith("stbot-c-"):
+                    order_reasons[order_id] = "EMA 9/21 direction changed"
+                elif client_id.startswith("stbot-m-"):
+                    order_reasons[order_id] = "Maker order timeout"
+                elif client_id.startswith("stbot-e-"):
+                    order_reasons[order_id] = "EMA 9/21 strategy signal"
+                elif client_id.startswith("stbot-"):
+                    order_reasons[order_id] = "Bot order (reason not recorded)"
         except Exception:
             log.exception("Could not read Delta order history to classify stop-loss fills")
-        rows = summarize_fills(payload.get("result", []), stop_order_ids)
+        rows = summarize_fills(payload.get("result", []), stop_order_ids, order_reasons)
         error = None
     except Exception as exc:
         rows, error = [], str(exc)

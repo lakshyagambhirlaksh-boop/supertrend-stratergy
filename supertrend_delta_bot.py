@@ -580,7 +580,7 @@ def place_market_order(symbol: str, lots: int, side: str, reduce_only: bool = Fa
         "side": side,
         "order_type": "market_order",
         "reduce_only": reduce_only,
-        "client_order_id": f"stbot-{symbol}-{int(time.time())}-{uuid.uuid4().hex[:6]}",
+        "client_order_id": f"stbot-m-{symbol}-{int(time.time())}-{uuid.uuid4().hex[:4]}",
     }
     if not LIVE_TRADING:
         log.warning("PAPER MODE: would use market fallback %s %s lots=%d reduce_only=%s",
@@ -777,12 +777,14 @@ def reconcile_position(
         if close_order is None:
             log.info("%s EMA is %s; place reduce-only close limit %s lots=%d",
                      contract.symbol, trend, close_side, abs(current))
-            place_post_only_limit_order(contract.symbol, abs(current), close_side, reduce_only=True)
+            place_post_only_limit_order(contract.symbol, abs(current), close_side, reduce_only=True,
+                                        client_order_prefix="stbot-c")
             log_trade_event(f"{instrument} close order pending because EMA turned {trend}")
         if open_order is None:
             log.info("%s EMA is %s; place new-side open limit %s lots=%d at the same time as close",
                      contract.symbol, trend, open_side, contract.size)
-            place_post_only_limit_order(contract.symbol, contract.size, open_side, reduce_only=False)
+            place_post_only_limit_order(contract.symbol, contract.size, open_side, reduce_only=False,
+                                        client_order_prefix="stbot-c")
             position_side = "long" if desired_sign == 1 else "short"
             log_trade_event(f"{instrument} {position_side} order pending alongside close because EMA turned {trend}")
         if not LIVE_TRADING:
@@ -806,7 +808,8 @@ def reconcile_position(
             side = "sell" if current_sign > 0 else "buy"
             reason = f"RSI {rsi:.1f} reached {RSI_LONG_TARGET:.0f}" if current_sign > 0 else f"RSI {rsi:.1f} reached {RSI_SHORT_TARGET:.0f}"
             log.info("%s %s; submitting reduce-only RSI target close", contract.symbol, reason)
-            place_post_only_limit_order(contract.symbol, abs(current), side, reduce_only=True)
+            place_post_only_limit_order(contract.symbol, abs(current), side, reduce_only=True,
+                                        client_order_prefix="stbot-r")
             log_trade_event(f"{contract.symbol.removesuffix('USD')} position closing: {reason}")
             if not LIVE_TRADING:
                 PAPER_POSITIONS[contract.symbol] = 0
@@ -840,7 +843,8 @@ def reconcile_position(
 
     log.info("%s EMA is %s; place maker %s order %s lots=%d",
              contract.symbol, "green" if direction == 1 else "red", action, side, lots)
-    place_post_only_limit_order(contract.symbol, lots, side, reduce_only=reduce_only)
+    place_post_only_limit_order(contract.symbol, lots, side, reduce_only=reduce_only,
+                                client_order_prefix="stbot-e")
     instrument = contract.symbol.removesuffix("USD")
     trend = "green" if direction == 1 else "red"
     if action == "open":
