@@ -30,10 +30,12 @@ from supertrend_delta_bot import (  # noqa: E402
     API_BASE,
     LIVE_TRADING,
     SUPPORTED_TIMEFRAMES,
+    add_ema,
     cancel_order,
     get_position,
     get_product_id,
     get_mark_price,
+    get_mark_candles,
     get_strategy_open_orders,
     order_age_seconds,
     place_post_only_limit_order,
@@ -79,6 +81,9 @@ ip_cache: dict[str, Any] = {"address": None, "checked_at": 0.0, "error": None}
 ip_lock = threading.Lock()
 product_id_cache: dict[str, int] = {}
 product_id_cache_lock = threading.Lock()
+ema_values_lock = threading.Lock()
+ema_values_cache: dict[str, Any] = {"checked_at": 0.0, "key": None, "values": [], "error": None}
+EMA_VALUES_CACHE_SECONDS = 5
 status_snapshot_lock = threading.Lock()
 status_snapshot: dict[str, Any] | None = None
 trade_activity_lock = threading.Lock()
@@ -146,6 +151,41 @@ def get_dashboard_product_ids(symbols: tuple[str, ...]) -> dict[str, int]:
         return {symbol: product_id_cache[symbol] for symbol in symbols}
 
 
+def get_dashboard_ema_values(symbols: tuple[str, ...], timeframe: str) -> tuple[list[dict[str, Any]], str | None]:
+    """Calculate displayed EMA values from Delta completed mark-price candles."""
+    key = (tuple(symbols), timeframe)
+    now = time.monotonic()
+    with ema_values_lock:
+        if ema_values_cache["key"] == key and now - ema_values_cache["checked_at"] < EMA_VALUES_CACHE_SECONDS:
+            return list(ema_values_cache["values"]), ema_values_cache["error"]
+
+    def read_ema(symbol: str) -> dict[str, Any]:
+        try:
+            frame = add_ema(get_mark_candles(symbol, timeframe))
+            latest = frame.iloc[-1]
+            fast = float(latest["ema_fast"])
+            slow = float(latest["ema_slow"])
+            return {
+                "symbol": symbol,
+                "ema9": fast,
+                "ema21": slow,
+                "error": None,
+            }
+        except Exception as exc:
+            return {"symbol": symbol, "ema9": None, "ema21": None, "direction": None, "error": str(exc)}
+
+    if symbols:
+        with ThreadPoolExecutor(max_workers=min(6, len(symbols))) as pool:
+            values = list(pool.map(read_ema, symbols))
+    else:
+        values = []
+    errors = [f"{item['symbol']}: {item['error']}" for item in values if item["error"]]
+    error = "; ".join(errors) if errors else None
+    with ema_values_lock:
+        ema_values_cache.update(checked_at=time.monotonic(), key=key, values=values, error=error)
+    return values, error
+
+
 PAGE = r'''<!doctype html>
 <html lang="en">
 <head>
@@ -162,6 +202,9 @@ PAGE = r'''<!doctype html>
     .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; } .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:20px; }
     .wide { grid-column:1/-1; } .label { color:var(--muted); font-size:13px; } .state { font-size:20px; font-weight:700; margin-top:5px; } .on { color:var(--green); } .off { color:var(--muted); } .error { color:var(--red); }
     .positions-card { padding:14px 18px; } .positions-card .open-trade-card { margin-top:10px; padding:14px 16px; border:1px solid var(--line); border-radius:12px; background:#fff9fc; }
+    .ema-card { padding:14px 18px; } .ema-table { width:100%; border-collapse:collapse; margin-top:8px; font-size:14px; }
+    .ema-table th,.ema-table td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
+    .ema-table th { color:var(--muted); font-size:12px; font-weight:650; } .ema-value { font-weight:700; font-variant-numeric:tabular-nums; }
     .open-trade-head { display:flex; align-items:center; justify-content:space-between; gap:12px; } .open-trade-title { font-size:18px; font-weight:750; }
     .open-trade-details { margin-top:7px; color:var(--muted); font-size:15px; } .close-trade { color:#fff; padding:8px 14px; font-size:15px; }
     .close-trade.close-long { background:#c62848; border-color:#c62848; } .close-trade.close-long:hover { background:#a51f3b; }
@@ -223,6 +266,11 @@ PAGE = r'''<!doctype html>
     <section class="card positions-card">
       <div class="label">Open strategy trades</div>
       <div id="positions"><p class="note">Loading positions…</p></div>
+    </section>
+    <section class="card wide ema-card">
+      <div class="label">EMA 9 and EMA 21</div>
+      <p id="emaCaption" class="note">Values from completed Delta mark-price candles.</p>
+      <div id="emaValues" class="activity-table-wrap">Loading EMA values...</div>
     </section>
     <section class="card connection-card">
       <div class="connection-grid">
@@ -305,6 +353,16 @@ async function refresh() {
       : 'Unavailable';
     $('accountBalance').className = `connection-value ${hasInrBalance ? '' : 'error'}`;
     $('accountBalance').title = d.balance_error || 'Delta USD wallet balance converted at the fixed rate of ₹85 per USD.';
+    $('emaCaption').textContent = `Completed-candle values · ${d.ema_timeframe || d.timeframe || '1m'} · refreshed every 5 seconds`;
+    const emaValues = d.ema_values || [];
+    if (!emaValues.length) {
+      $('emaValues').innerHTML = `<p class="note">${escapeHtml(d.ema_error || 'No EMA values available.')}</p>`;
+    } else {
+      $('emaValues').innerHTML = `<table class="ema-table"><thead><tr><th>Segment</th><th>EMA 9</th><th>EMA 21</th></tr></thead><tbody>${emaValues.map(item => {
+        const unavailable = item.error ? 'Unavailable' : '—';
+        return `<tr title="${escapeHtml(item.error || '')}"><td>${escapeHtml(item.symbol)}</td><td class="ema-value">${item.ema9 == null ? unavailable : formatEma(item.ema9)}</td><td class="ema-value">${item.ema21 == null ? unavailable : formatEma(item.ema21)}</td></tr>`;
+      }).join('')}</tbody></table>`;
+    }
     const tradeRows = d.trade_activity || [];
     if (d.trade_activity_error) {
       $('tradeActivity').innerHTML = `<p class="error">Could not read Delta fills: ${escapeHtml(d.trade_activity_error)}</p>`;
@@ -329,6 +387,7 @@ async function refresh() {
 }
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function formatPrice(value) { const price = Number(value); return Number.isFinite(price) ? price.toFixed(2) : 'unavailable'; }
+function formatEma(value) { const price = Number(value); return Number.isFinite(price) ? price.toLocaleString('en-US', {maximumFractionDigits:8}) : 'unavailable'; }
 function formatPnl(value) { const pnl = Number(value); return Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}` : 'unavailable'; }
 function formatActivityPnl(value, currency) { const pnl = Number(value); return Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} ${currency || 'USD'}` : '—'; }
 function selectedSymbols() {
@@ -1026,6 +1085,14 @@ def build_status_snapshot() -> dict[str, Any]:
     else:
         public_ip, public_ip_error = get_public_ip()
 
+    ema_timeframe = active_timeframe if running and active_timeframe else selected_timeframe
+    ema_segment = active_segment if running and active_segment else selected_segment
+    ema_symbols = tuple(
+        symbol.strip().upper() for symbol in str(ema_segment).split(",")
+        if symbol.strip().upper() in SUPPORTED_SYMBOLS
+    )
+    ema_values, ema_error = get_dashboard_ema_values(ema_symbols, ema_timeframe)
+
     return {
         "running": running,
         "process_alive": process_alive,
@@ -1043,6 +1110,9 @@ def build_status_snapshot() -> dict[str, Any]:
         "balance_error": balance_error,
         "trade_activity": trade_activity,
         "trade_activity_error": trade_activity_error,
+        "ema_timeframe": ema_timeframe,
+        "ema_values": ema_values,
+        "ema_error": ema_error,
         "last_error": last_error,
         "supported_timeframes": list(SUPPORTED_TIMEFRAMES),
     }
