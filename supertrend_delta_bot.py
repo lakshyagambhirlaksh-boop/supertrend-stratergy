@@ -609,8 +609,12 @@ def place_post_only_limit_order(
                 raise
             tick = get_product_tick_size(symbol)
             quote = Decimal(get_best_quote(symbol, side))
-            # Move one valid tick farther from the market before retrying.
-            price_ticks = quote / tick
+            # Move at least one valid tick farther away than both the rejected
+            # price and the refreshed passive quote. Recomputing only from the
+            # quote can repeat the same rejected price when the book is static.
+            rejected_price = Decimal(limit_price)
+            safer_reference = min(rejected_price, quote) if side == "buy" else max(rejected_price, quote)
+            price_ticks = safer_reference / tick
             if side == "buy":
                 price_ticks = price_ticks.to_integral_value(rounding=ROUND_FLOOR) - 1
             else:
