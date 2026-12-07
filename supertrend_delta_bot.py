@@ -38,6 +38,7 @@ RSI_LONG_TARGET = 75.0
 RSI_SHORT_TARGET = 25.0
 RISK_REWARD_TARGET = 3.0
 STOP_LOOKBACK_CANDLES = 20
+CANDLE_TARGET_LOOKBACK = 35
 CANDLE_MATCH_FRACTION = 0.10
 BREAKOUT_WINDOW_CANDLES = 5
 TRAIL_STATE_PATH = Path(__file__).with_name(".strategy_trailing_stops.json")
@@ -642,6 +643,7 @@ def order_age_seconds(order: dict[str, Any]) -> float | None:
 def reconcile_position(
     contract: Contract, product_id: int, direction: int | None, rsi: float,
     long_stop_level: float, short_stop_level: float,
+    last_35_high: float, last_35_low: float,
     rsi_long_trigger: bool, rsi_short_trigger: bool,
 ) -> None:
     """Manage risk continuously and enter/reverse only on a candle breakout."""
@@ -758,8 +760,14 @@ def reconcile_position(
         if risk_distance > 0:
             rr_target_price = entry_price + RISK_REWARD_TARGET * risk_distance * current_sign
             rr_target_hit = mark_price >= rr_target_price if current_sign > 0 else mark_price <= rr_target_price
-    long_target_hit = current_sign > 0 and (rsi_long_trigger or rr_target_hit)
-    short_target_hit = current_sign < 0 and (rsi_short_trigger or rr_target_hit)
+    candle_target_price = last_35_high if current_sign > 0 else last_35_low
+    candle_target_hit = False
+    if current_sign and entry_price is not None and mark_price is not None:
+        favorable_target = candle_target_price > entry_price if current_sign > 0 else candle_target_price < entry_price
+        if favorable_target:
+            candle_target_hit = mark_price >= candle_target_price if current_sign > 0 else mark_price <= candle_target_price
+    long_target_hit = current_sign > 0 and (rsi_long_trigger or rr_target_hit or candle_target_hit)
+    short_target_hit = current_sign < 0 and (rsi_short_trigger or rr_target_hit or candle_target_hit)
     if pending_target_close is not None or long_target_hit or short_target_hit:
         for order in existing_orders:
             if pending_target_close is None or order.get("id") != pending_target_close.get("id"):
@@ -770,6 +778,9 @@ def reconcile_position(
             side = "sell" if current_sign > 0 else "buy"
             if rr_target_hit:
                 reason = f"1:3 risk/reward target reached at {rr_target_price:.8g}"
+            elif candle_target_hit:
+                swing = "last-35-candle high" if current_sign > 0 else "last-35-candle low"
+                reason = f"{swing} target reached at {candle_target_price:.8g}"
             else:
                 reason = f"RSI {rsi:.1f} reached {RSI_LONG_TARGET:.0f}" if current_sign > 0 else f"RSI {rsi:.1f} reached {RSI_SHORT_TARGET:.0f}"
             log.info("%s %s; submitting reduce-only post-only target close", contract.symbol, reason)
@@ -899,6 +910,9 @@ def main() -> None:
                 recent_candles = candles.tail(STOP_LOOKBACK_CANDLES)
                 long_stop_level = float(recent_candles["low"].min())
                 short_stop_level = float(recent_candles["high"].max())
+                target_candles = candles.tail(CANDLE_TARGET_LOOKBACK)
+                last_35_high = float(target_candles["high"].max())
+                last_35_low = float(target_candles["low"].min())
                 candle_time = int(latest["time"])
                 timeframe_seconds = SUPPORTED_TIMEFRAMES[TIMEFRAME]
                 new_closed_candle = last_processed.get(contract.symbol) != candle_time
@@ -951,6 +965,7 @@ def main() -> None:
                 reconcile_position(contract, product_ids[contract.symbol],
                                    signal_direction, current_rsi,
                                    long_stop_level, short_stop_level,
+                                   last_35_high, last_35_low,
                                    previous_rsi < RSI_LONG_TARGET <= current_rsi,
                                    previous_rsi > RSI_SHORT_TARGET >= current_rsi)
                 if setup is not None and setup["triggered"] is not None:

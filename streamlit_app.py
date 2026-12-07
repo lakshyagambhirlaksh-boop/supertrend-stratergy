@@ -358,7 +358,7 @@ def run() -> None:
             if button_cols[1].button("Stop strategy", disabled=not running, use_container_width=True):
                 _stop()
                 st.rerun()
-            st.caption("Maker limits are repriced every 2 seconds up to five times and remain pending if unfilled. Stop leaves open positions as-is.")
+            st.caption("Exits: RSI threshold, 1:3 target, or last-35-candle high/low. Maker limits are repriced every 2 seconds up to five times and remain pending if unfilled. Stop leaves open positions as-is.")
 
     with right:
         with st.container(border=True):

@@ -416,7 +416,7 @@ async function startBot() {
   if (!Number.isInteger(lots) || lots < 1 || lots > 10000) { alert('Lots must be a whole number from 1 to 10000.'); return; }
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
-  if (!confirm(`Start LIVE trading on ${symbols.map(s => s.replace('USD','')).join(' + ')} using ${timeframe}? Size: ${sizeText}. Maker limits are repriced every 2 seconds up to five times and remain pending if unfilled.`)) return;
+  if (!confirm(`Start LIVE trading on ${symbols.map(s => s.replace('USD','')).join(' + ')} using ${timeframe}? Size: ${sizeText}. Exits: RSI, 1:3 target, or last-35-candle high/low. Maker limits are repriced every 2 seconds up to five times and remain pending if unfilled.`)) return;
   $('status').textContent = 'RUNNING · STARTING';
   $('status').className = 'state on';
   $('live').textContent = 'Starting the strategy and connecting to Delta…';
