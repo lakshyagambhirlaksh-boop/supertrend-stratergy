@@ -36,6 +36,7 @@ TIMEFRAME = os.getenv("TIMEFRAME", "5m").strip().lower()
 RSI_LENGTH = 14
 RSI_LONG_TARGET = 75.0
 RSI_SHORT_TARGET = 25.0
+RISK_REWARD_TARGET = 3.0
 STOP_LOOKBACK_CANDLES = 20
 CANDLE_MATCH_FRACTION = 0.10
 BREAKOUT_WINDOW_CANDLES = 5
@@ -43,10 +44,9 @@ TRAIL_STATE_PATH = Path(__file__).with_name(".strategy_trailing_stops.json")
 EXIT_COOLDOWN_SECONDS = 5 * 60
 EXIT_COOLDOWN_FILE = Path(__file__).with_name(".strategy_exit_cooldowns.json")
 CANDLE_LIMIT = 500
-# Check pending maker orders every 2 seconds, reprice five times, then use the
-# market fallback only after 12 seconds if any remainder is still unfilled.
+# Check pending maker orders every 2 seconds and reprice five times. Orders
+# remain post-only if they are still unfilled; the protective stop is separate.
 POLL_SECONDS = 2
-MAKER_TIMEOUT_SECONDS = 12
 MAKER_REPRICE_SECONDS = (2, 4, 6, 8, 10)
 PRODUCT_TICK_SIZES: dict[str, Decimal] = {}
 STOP_REQUESTED = False
@@ -557,19 +557,11 @@ def reprice_post_only_order(product_id: int, symbol: str, order: dict[str, Any])
 def manage_pending_maker_order(
     contract: Contract, product_id: int, direction: int, order: dict[str, Any]
 ) -> None:
-    """Reprice at 2, 4, 6, 8, and 10 seconds; market fallback at 12 seconds."""
+    """Reprice post-only at 2, 4, 6, 8, and 10 seconds; never cross to market."""
     order_id = str(order.get("id") or order.get("client_order_id") or "")
     age = order_age_seconds(order)
     if age is None:
         return
-    if age >= MAKER_TIMEOUT_SECONDS:
-        log.warning("%s maker order %s unfilled for %.1fs; switching remaining quantity to market",
-                    contract.symbol, order_id, age)
-        if LIVE_TRADING:
-            market_fallback_for_pending(contract, product_id, direction, order)
-        ORDER_REPRICE_ATTEMPTS.pop(order_id, None)
-        return
-
     completed_attempts = ORDER_REPRICE_ATTEMPTS.get(order_id, 0)
     next_attempt = completed_attempts + 1
     if next_attempt > len(MAKER_REPRICE_SECONDS) or age < MAKER_REPRICE_SECONDS[next_attempt - 1]:
@@ -627,29 +619,6 @@ def place_post_only_limit_order(
                         side, symbol, limit_price, attempt + 1)
 
 
-def place_market_order(symbol: str, lots: int, side: str, reduce_only: bool = False) -> None:
-    payload = {
-        "product_symbol": symbol,
-        "size": int(lots),
-        "side": side,
-        "order_type": "market_order",
-        "reduce_only": reduce_only,
-        "client_order_id": make_client_order_id("stbot-m", symbol),
-    }
-    if not LIVE_TRADING:
-        log.warning("PAPER MODE: would use market fallback %s %s lots=%d reduce_only=%s",
-                    symbol, side, lots, reduce_only)
-        return
-    data = signed_request("POST", "/v2/orders", body_obj=payload)
-    result = data.get("result", data)
-    log.warning("Maker timeout: Delta accepted market fallback id=%s %s %s lots=%d reduce_only=%s",
-                result.get("id"), symbol, side, lots, reduce_only)
-    instrument = symbol.removesuffix("USD")
-    trade_side = "long" if side == "buy" else "short"
-    action = f"close {('long' if side == 'sell' else 'short')}" if reduce_only else f"{trade_side} market order"
-    log_trade_event(f"{instrument} {action} order placed after the 12-second maker timeout")
-
-
 def order_age_seconds(order: dict[str, Any]) -> float | None:
     created = order.get("created_at")
     try:
@@ -668,69 +637,6 @@ def order_age_seconds(order: dict[str, Any]) -> float | None:
     elif timestamp > 1e11:  # tolerate millisecond timestamps
         timestamp /= 1_000
     return max(0.0, time.time() - timestamp)
-
-
-def market_fallback_for_pending(
-    contract: Contract, product_id: int, direction: int, order: dict[str, Any]
-) -> None:
-    """Cancel an expired maker order and market the still-needed quantity."""
-    cancel_order(product_id, order)
-    time.sleep(0.25)
-    current = get_position(product_id)
-    if bool(order.get("reduce_only")):
-        if current == 0:
-            log.info("%s position closed while cancelling maker order; no market fallback needed", contract.symbol)
-            return
-        side = "sell" if current > 0 else "buy"
-        place_market_order(contract.symbol, abs(current), side, reduce_only=True)
-        return
-
-    desired_sign = 1 if direction == 1 else -1
-    current_sign = 0 if current == 0 else (1 if current > 0 else -1)
-    if current_sign not in (0, desired_sign):
-        log.warning("%s position changed while cancelling maker order; skipping market fallback", contract.symbol)
-        return
-    remaining = contract.size - abs(current) if current_sign == desired_sign else contract.size
-    if remaining > 0:
-        side = "buy" if desired_sign == 1 else "sell"
-        place_market_order(contract.symbol, remaining, side)
-
-
-def market_fallback_for_reversal(
-    contract: Contract, product_id: int, direction: int, orders: list[dict[str, Any]]
-) -> None:
-    """Cancel both reversal limits, then safely reconcile the net position at market."""
-    for order in orders:
-        try:
-            cancel_order(product_id, order)
-        except Exception:
-            log.exception("Could not cancel reversal order %s for %s", order.get("id"), contract.symbol)
-    time.sleep(0.25)
-    remaining_orders = get_strategy_open_orders(product_id)
-    if remaining_orders:
-        log.warning("%s reversal fallback deferred because strategy orders remain open", contract.symbol)
-        return
-
-    desired_sign = 1 if direction == 1 else -1
-    current = get_position(product_id)
-    current_sign = 0 if current == 0 else (1 if current > 0 else -1)
-    if current_sign not in (0, desired_sign):
-        close_side = "sell" if current > 0 else "buy"
-        place_market_order(contract.symbol, abs(current), close_side, reduce_only=True)
-        time.sleep(0.5)
-        current = get_position(product_id)
-        current_sign = 0 if current == 0 else (1 if current > 0 else -1)
-
-    if current_sign == desired_sign:
-        remaining_lots = max(0, contract.size - abs(current))
-    elif current == 0:
-        remaining_lots = contract.size
-    else:
-        log.error("%s reversal fallback could not flatten the opposing position; leaving it unchanged", contract.symbol)
-        return
-    if remaining_lots:
-        open_side = "buy" if desired_sign == 1 else "sell"
-        place_market_order(contract.symbol, remaining_lots, open_side)
 
 
 def reconcile_position(
@@ -817,13 +723,6 @@ def reconcile_position(
                 cancel_order(product_id, order)
 
         reversal_orders = [order for order in (close_order, open_order) if order is not None]
-        expired = [order for order in reversal_orders
-                   if (order_age_seconds(order) or 0) >= MAKER_TIMEOUT_SECONDS]
-        if expired and LIVE_TRADING:
-            log.warning("%s reversal maker order timed out; cancelling the pair before market reconciliation",
-                        contract.symbol)
-            market_fallback_for_reversal(contract, product_id, direction, reversal_orders)
-            return
         for order in reversal_orders:
             manage_pending_maker_order(contract, product_id, direction, order)
 
@@ -850,8 +749,17 @@ def reconcile_position(
                                  if current_sign != 0
                                  and order.get("side") == target_close_side
                                  and bool(order.get("reduce_only"))), None)
-    long_target_hit = current_sign > 0 and rsi_long_trigger
-    short_target_hit = current_sign < 0 and rsi_short_trigger
+    rr_target_price: float | None = None
+    rr_target_hit = False
+    if current_sign and entry_price is not None and mark_price is not None:
+        with TRAIL_STATE_LOCK:
+            trailing_state = TRAIL_STATE.get(contract.symbol)
+            risk_distance = float(trailing_state["distance"]) if trailing_state else 0.0
+        if risk_distance > 0:
+            rr_target_price = entry_price + RISK_REWARD_TARGET * risk_distance * current_sign
+            rr_target_hit = mark_price >= rr_target_price if current_sign > 0 else mark_price <= rr_target_price
+    long_target_hit = current_sign > 0 and (rsi_long_trigger or rr_target_hit)
+    short_target_hit = current_sign < 0 and (rsi_short_trigger or rr_target_hit)
     if pending_target_close is not None or long_target_hit or short_target_hit:
         for order in existing_orders:
             if pending_target_close is None or order.get("id") != pending_target_close.get("id"):
@@ -860,8 +768,11 @@ def reconcile_position(
             manage_pending_maker_order(contract, product_id, direction, pending_target_close)
         else:
             side = "sell" if current_sign > 0 else "buy"
-            reason = f"RSI {rsi:.1f} reached {RSI_LONG_TARGET:.0f}" if current_sign > 0 else f"RSI {rsi:.1f} reached {RSI_SHORT_TARGET:.0f}"
-            log.info("%s %s; submitting reduce-only RSI target close", contract.symbol, reason)
+            if rr_target_hit:
+                reason = f"1:3 risk/reward target reached at {rr_target_price:.8g}"
+            else:
+                reason = f"RSI {rsi:.1f} reached {RSI_LONG_TARGET:.0f}" if current_sign > 0 else f"RSI {rsi:.1f} reached {RSI_SHORT_TARGET:.0f}"
+            log.info("%s %s; submitting reduce-only post-only target close", contract.symbol, reason)
             place_post_only_limit_order(contract.symbol, abs(current), side, reduce_only=True,
                                         client_order_prefix="stbot-r")
             log_trade_event(f"{contract.symbol.removesuffix('USD')} position closing: {reason}")

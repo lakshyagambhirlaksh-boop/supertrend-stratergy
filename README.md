@@ -4,13 +4,13 @@ This bot trades Delta India perpetual futures using a two-candle breakout setup 
 
 - Compare each pair of consecutive completed candles. Their lows qualify for a long setup, or their highs qualify for a short setup, when the gap between them is no more than 10% of the smaller candle's high-to-low range.
 - The smaller candle in the pair sets the breakout level. Within the next five candles, a live mark price crossing above its high triggers a long; crossing below its low triggers a short. The bot checks live mark price every two seconds.
-- The stop starts at the lower low of the matched pair for a long, or the higher high for a short. Its entry-to-stop distance is then used for the existing fixed-distance trailing behavior. RSI(14) remains an exit target on the selected timeframe: a long target at RSI 75 and a short target at RSI 25. After a target or stop exit, it waits for a new candle breakout or five minutes before entering again.
+- The stop starts at the lower low of the matched pair for a long, or the higher high for a short. The entry-to-initial-stop distance is 1R and is used for the existing fixed-distance trailing behavior. The bot also keeps the RSI(14) target (long at RSI 75, short at RSI 25) and adds a 3R price target. Whichever target condition happens first submits a reduce-only close. After a target or stop exit, it waits for a new candle breakout or five minutes before entering again.
 
 The dashboard offers BTCUSD, ETHUSD, SOLUSD, XRPUSD, BNBUSD, XAUTUSD, SNDKBUSD, SOXLBUSD, and MVLLBUSD. **Select all** is on by default.
 
 Set one shared `LOTS_PER_SEGMENT` value. That many contract lots are used for every selected instrument. Each product's contract size and exposure can differ.
 
-Orders start as post-only limit orders. The bot checks pending orders every 2 seconds and reprices them at 2, 4, 6, 8, and 10 seconds. At 12 seconds, an unfilled remainder may fall back to a market order and incur taker fees. A reversal submits the reduce-only close and new-side entry orders in the same reconciliation cycle. Stopping the bot cancels its pending orders and leaves positions open.
+Regular entries, reversals, target closes, and manual closes use post-only limit orders. The bot checks pending strategy orders every 2 seconds and reprices them at 2, 4, 6, 8, and 10 seconds. If still unfilled, they stay pending as maker orders; they do not switch to market. The separate protective stop is a reduce-only stop-market order. A reversal submits the reduce-only close and new-side entry orders in the same reconciliation cycle. Stopping the bot cancels its pending orders and leaves positions open.
 
 ## Setup
 
