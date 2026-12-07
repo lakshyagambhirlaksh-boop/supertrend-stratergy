@@ -269,6 +269,8 @@ def find_candle_breakout_setup(frame: pd.DataFrame) -> dict[str, Any] | None:
     return {
         "long_trigger": float(smaller["high"]) if long_match else None,
         "short_trigger": float(smaller["low"]) if short_match else None,
+        "long_stop": min(float(first["low"]), float(second["low"])) if long_match else None,
+        "short_stop": max(float(first["high"]), float(second["high"])) if short_match else None,
         "smaller_range": smaller_range,
         "match_tolerance": tolerance,
         "candle_time": int(second["time"]),
@@ -374,7 +376,7 @@ def get_strategy_open_stops(product_id: int) -> list[dict[str, Any]]:
 
 
 def rolling_candle_stop_price(symbol: str, position: int, level: float) -> str:
-    """Round the 20-candle low/high to a valid Delta price tick."""
+    """Round a stop level to a valid Delta price tick."""
     tick = get_product_tick_size(symbol)
     ticks = Decimal(str(level)) / tick
     rounding = ROUND_FLOOR if position > 0 else ROUND_CEILING
@@ -397,7 +399,7 @@ def place_rolling_candle_stop(contract: Contract, product_id: int, position: int
     }
     data = signed_request("POST", "/v2/orders", body_obj=payload)
     result = data.get("result", data)
-    log.warning("Placed reduce-only 20-candle stop id=%s %s %s lots=%d at %s",
+    log.warning("Placed reduce-only matched-candle trailing stop id=%s %s %s lots=%d at %s",
                 result.get("id"), contract.symbol, side, abs(position), price)
 
 
@@ -415,7 +417,7 @@ def sync_rolling_candle_stop(
     entry_price: float | None,
     mark_price: float | None,
 ) -> None:
-    """Set initial risk from the 20-candle extreme, then trail by that distance."""
+    """Set initial risk at the matched-pair extreme, then trail by that distance."""
     if not LIVE_TRADING:
         return
     stops = get_strategy_open_stops(product_id)
@@ -498,7 +500,7 @@ def sync_rolling_candle_stop(
             "size": abs(position),
             "stop_price": desired_price,
         })
-        log.info("Updated 20-candle stop for %s to %s (%d lots)",
+        log.info("Updated matched-candle trailing stop for %s to %s (%d lots)",
                  contract.symbol, desired_price, abs(position))
 
 
@@ -993,6 +995,10 @@ def main() -> None:
                     last_processed[contract.symbol] = candle_time
 
                 setup = active_setups.get(contract.symbol)
+                if setup is not None and setup["triggered"] == 1 and setup["long_stop"] is not None:
+                    long_stop_level = float(setup["long_stop"])
+                elif setup is not None and setup["triggered"] == -1 and setup["short_stop"] is not None:
+                    short_stop_level = float(setup["short_stop"])
                 now = time.time()
                 if setup is not None and setup["triggered"] is None and now >= setup["expires_at"]:
                     active_setups.pop(contract.symbol, None)

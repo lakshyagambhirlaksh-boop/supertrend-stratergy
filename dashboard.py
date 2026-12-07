@@ -706,7 +706,7 @@ def summarize_fills(
         is_stop_fill = str(fill.get("order_id", "")) in stop_order_ids
         reason = order_reasons.get(str(fill.get("order_id", "")))
         if is_stop_fill:
-            reason = "20-candle trailing stop"
+            reason = "Matched-candle trailing stop"
         elif not reason or reason == "Reason not found in strategy log":
             reason = infer_trade_reason(symbol, parse_fill_time(fill.get("created_at"))[0], reason_events)
             if not reason:

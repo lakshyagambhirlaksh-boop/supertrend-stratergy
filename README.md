@@ -4,7 +4,7 @@ This bot trades Delta India perpetual futures using a two-candle breakout setup 
 
 - Compare each pair of consecutive completed candles. Their lows qualify for a long setup, or their highs qualify for a short setup, when the gap between them is no more than 10% of the smaller candle's high-to-low range.
 - The smaller candle in the pair sets the breakout level. Within the next five candles, a live mark price crossing above its high triggers a long; crossing below its low triggers a short. The bot checks live mark price every two seconds.
-- RSI(14) remains an exit target on the selected timeframe: a long target at RSI 75 and a short target at RSI 25. The bot also keeps the 20-candle initial stop and fixed-distance trailing stop. After a target or stop exit, it waits for a new candle breakout or five minutes before entering again.
+- The stop starts at the lower low of the matched pair for a long, or the higher high for a short. Its entry-to-stop distance is then used for the existing fixed-distance trailing behavior. RSI(14) remains an exit target on the selected timeframe: a long target at RSI 75 and a short target at RSI 25. After a target or stop exit, it waits for a new candle breakout or five minutes before entering again.
 
 The dashboard offers BTCUSD, ETHUSD, SOLUSD, XRPUSD, BNBUSD, XAUTUSD, SNDKBUSD, SOXLBUSD, and MVLLBUSD. **Select all** is on by default.
 
@@ -27,7 +27,7 @@ python .\dashboard.py
 
 Open `http://127.0.0.1:8765`. The dashboard is bound to localhost by default. For VPS access, use an SSH tunnel rather than exposing the unauthenticated control page publicly.
 
-For an open long, the bot starts with a separate reduce-only stop-market order at the lowest low of the last 20 completed candles. For an open short, it starts at the highest high of those candles. The distance from entry to that initial stop becomes the trailing distance: as price moves favorably, the stop follows the best observed mark price by that same number of points and never loosens. Trailing state persists across bot restarts. After a target or stop exit, that segment waits for a new qualifying candle breakout or five minutes, whichever comes first, before entering again.
+For an open long, the bot starts with a separate reduce-only stop-market order at the lower low of its matched pair; for a short, at the higher high. The distance from entry to that initial stop becomes the trailing distance: as price moves favorably, the stop follows the best observed mark price by that same number of points and never loosens. Trailing state persists across bot restarts. After a target or stop exit, that segment waits for a new qualifying candle breakout or five minutes, whichever comes first, before entering again.
 
 The dashboard saves timeframe, segment selection, and shared lot size into `.env`. It retries temporary bot errors, but trading pauses while the exchange or API is unavailable.
 
