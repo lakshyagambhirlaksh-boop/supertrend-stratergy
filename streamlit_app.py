@@ -23,7 +23,7 @@ BOT_PATH = ROOT / "supertrend_delta_bot.py"
 PID_PATH = Path("/tmp/delta_supertrend_bot.pid")
 LOG_PATH = Path("/tmp/delta_supertrend_bot.log")
 TIMEFRAMES = ("5m", "10m", "15m", "30m", "1h")
-TRADE_SYMBOLS = ("ETHUSD", "SOLUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
+TRADE_SYMBOLS = ("BTCUSD", "ETHUSD", "SOLUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
 POSITIONS_SYMBOLS = TRADE_SYMBOLS
 SECRETS_CONFIG_ERROR: str | None = None
 _manual_close_reprice_lock = threading.Lock()
@@ -283,7 +283,7 @@ def run() -> None:
     title_col, api_col = st.columns([4, 1])
     with title_col:
         st.title("Delta EMA 9/21 Strategy")
-        st.caption("ETHUSD / SOLUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | EMA 9/21 crossover | 20-candle initial stop with fixed-distance trailing | RSI(14) targets 75/25")
+        st.caption("BTCUSD / ETHUSD / SOLUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | EMA 9/21 crossover | 20-candle initial stop with fixed-distance trailing | RSI(14) targets 75/25")
     with api_col:
         if api_authenticated:
             label, color = "CONNECTED", "#008b69"

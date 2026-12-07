@@ -121,6 +121,7 @@ def configured_contracts() -> list[Contract]:
         allowed = ", ".join(SUPPORTED_TIMEFRAMES)
         raise ValueError(f"TIMEFRAME must be one of: {allowed}")
     all_contracts = {
+        "BTCUSD": Contract("BTCUSD", int(os.getenv("LOTS_PER_SEGMENT", os.getenv("BTC_SIZE", "1")))),
         "ETHUSD": Contract("ETHUSD", int(os.getenv("LOTS_PER_SEGMENT", os.getenv("ETH_SIZE", "1")))),
         "SOLUSD": Contract("SOLUSD", int(os.getenv("LOTS_PER_SEGMENT", os.getenv("SOL_SIZE", "1")))),
         "XRPUSD": Contract("XRPUSD", int(os.getenv("LOTS_PER_SEGMENT", os.getenv("XRP_SIZE", "1")))),
@@ -132,11 +133,11 @@ def configured_contracts() -> list[Contract]:
     }
     selected_symbols = [
         symbol.strip().upper()
-        for symbol in os.getenv("TRADE_SYMBOLS", "ETHUSD,SOLUSD,XRPUSD,BNBUSD,XAUTUSD,SNDKBUSD,SOXLBUSD,MVLLBUSD").split(",")
+        for symbol in os.getenv("TRADE_SYMBOLS", "BTCUSD,ETHUSD,SOLUSD,XRPUSD,BNBUSD,XAUTUSD,SNDKBUSD,SOXLBUSD,MVLLBUSD").split(",")
         if symbol.strip()
     ]
     if not selected_symbols or any(symbol not in all_contracts for symbol in selected_symbols):
-        raise ValueError("TRADE_SYMBOLS must contain ETHUSD, SOLUSD, XRPUSD, BNBUSD, XAUTUSD, SNDKBUSD, SOXLBUSD, and/or MVLLBUSD")
+        raise ValueError("TRADE_SYMBOLS must contain BTCUSD, ETHUSD, SOLUSD, XRPUSD, BNBUSD, XAUTUSD, SNDKBUSD, SOXLBUSD, and/or MVLLBUSD")
     contracts = [all_contracts[symbol] for symbol in dict.fromkeys(selected_symbols)]
     if any(contract.size <= 0 for contract in contracts):
         raise ValueError("All configured segment lot sizes must be positive integers")

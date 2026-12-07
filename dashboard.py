@@ -48,7 +48,7 @@ BOT_PATH = ROOT / "supertrend_delta_bot.py"
 LOG_PATH = ROOT / "strategy.log"
 HOST = os.getenv("DASHBOARD_HOST", "127.0.0.1")
 PORT = int(os.getenv("DASHBOARD_PORT", "8765"))
-SUPPORTED_SYMBOLS = ("ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
+SUPPORTED_SYMBOLS = ("BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
 SUPPORTED_SEGMENTS = {",".join(c) for size in range(1, len(SUPPORTED_SYMBOLS) + 1) for c in combinations(SUPPORTED_SYMBOLS, size)}
 
 app = Flask(__name__)
@@ -67,7 +67,7 @@ active_segment: str | None = None
 selected_timeframe = os.getenv("TIMEFRAME", "5m").strip().lower()
 if selected_timeframe not in SUPPORTED_TIMEFRAMES:
     selected_timeframe = "5m"
-selected_segment = os.getenv("TRADE_SYMBOLS", "ETHUSD,SOLUSD,XRPUSD,BNBUSD,XAUTUSD,SNDKBUSD,SOXLBUSD,MVLLBUSD").strip().upper()
+selected_segment = os.getenv("TRADE_SYMBOLS", "BTCUSD,ETHUSD,SOLUSD,XRPUSD,BNBUSD,XAUTUSD,SNDKBUSD,SOXLBUSD,MVLLBUSD").strip().upper()
 selected_sizes = {
     "ETH_SIZE": int(os.getenv("ETH_SIZE", "1")),
     "SOL_SIZE": int(os.getenv("SOL_SIZE", "1")),
@@ -231,7 +231,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta EMA 9/21 Strategy</h1><p class="sub">ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · EMA 9/21 crossover · 20-candle initial stop with fixed-distance trailing · RSI(14) targets 75/25</p></div>
+    <div><h1>Delta EMA 9/21 Strategy</h1><p class="sub">BTC, ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · EMA 9/21 crossover · 20-candle initial stop with fixed-distance trailing · RSI(14) targets 75/25</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checking…</div></div>
   </div>
   <div class="grid">
@@ -246,6 +246,7 @@ PAGE = r'''<!doctype html>
           <label><input id="selectAllSegments" type="checkbox" style="width:16px"> Select all</label>
           <label><input class="segment-check" type="checkbox" value="SOXLBUSD" style="width:16px"> SOXLBUSD</label>
           <label><input class="segment-check" type="checkbox" value="MVLLBUSD" style="width:16px"> MVLLBUSD</label>
+          <label><input class="segment-check" type="checkbox" value="BTCUSD" style="width:16px"> BTC</label>
           <label><input class="segment-check" type="checkbox" value="ETHUSD" style="width:16px"> ETH</label>
           <label><input class="segment-check" type="checkbox" value="SOLUSD" style="width:16px"> SOL</label>
           <label><input class="segment-check" type="checkbox" value="XRPUSD" style="width:16px"> XRP</label>
@@ -393,7 +394,7 @@ function formatEma(value) { const price = Number(value); return Number.isFinite(
 function formatPnl(value) { const pnl = Number(value); return Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}` : 'unavailable'; }
 function formatActivityPnl(value, currency) { const pnl = Number(value); return Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} ${currency || 'USD'}` : '—'; }
 function selectedSymbols() {
-  return ['ETHUSD','SOLUSD','XRPUSD','BNBUSD','XAUTUSD','SNDKBUSD','SOXLBUSD','MVLLBUSD'].filter(symbol =>
+  return ['BTCUSD','ETHUSD','SOLUSD','XRPUSD','BNBUSD','XAUTUSD','SNDKBUSD','SOXLBUSD','MVLLBUSD'].filter(symbol =>
     document.querySelector(`.segment-check[value="${symbol}"]`).checked);
 }
 async function submitSegments() {
@@ -1001,7 +1002,7 @@ def build_status_snapshot() -> dict[str, Any]:
     trade_activity_error = None
     if API_KEY and API_SECRET:
         try:
-            symbols = ("ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
+            symbols = ("BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
             # Product metadata is static and was being fetched again on every
             # two-second dashboard poll. Resolve once, in parallel, then reuse.
             product_ids = get_dashboard_product_ids(symbols)

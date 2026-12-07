@@ -7,7 +7,7 @@ This bot trades Delta India perpetual futures using the **EMA 9/21 crossover** o
 - Signals use completed candles, so the bot waits for the selected candle to close before acting.
 - RSI(14) is calculated on the same timeframe. When RSI crosses up to 75, it submits a reduce-only profit close for a long; when RSI crosses down to 25, it closes a short. After a target or stop exit, that segment waits for an EMA crossover or five minutes, whichever comes first, before entering again.
 
-The dashboard offers ETHUSD, SOLUSD, XRPUSD, BNBUSD, XAUTUSD, SNDKBUSD, SOXLBUSD, and MVLLBUSD. **Select all** is on by default.
+The dashboard offers BTCUSD, ETHUSD, SOLUSD, XRPUSD, BNBUSD, XAUTUSD, SNDKBUSD, SOXLBUSD, and MVLLBUSD. **Select all** is on by default.
 
 Set one shared `LOTS_PER_SEGMENT` value. That many contract lots are used for every selected instrument. Each product's contract size and exposure can differ.
 
