@@ -1,4 +1,4 @@
-"""Local web dashboard for starting/stopping the Delta EMA bot."""
+"""Local web dashboard for starting/stopping the Delta candle-breakout bot."""
 
 from __future__ import annotations
 
@@ -30,12 +30,10 @@ from supertrend_delta_bot import (  # noqa: E402
     API_BASE,
     LIVE_TRADING,
     SUPPORTED_TIMEFRAMES,
-    add_ema,
     cancel_order,
     get_position,
     get_product_id,
     get_mark_price,
-    get_mark_candles,
     get_strategy_open_orders,
     order_age_seconds,
     place_post_only_limit_order,
@@ -83,9 +81,6 @@ ip_cache: dict[str, Any] = {"address": None, "checked_at": 0.0, "error": None}
 ip_lock = threading.Lock()
 product_id_cache: dict[str, int] = {}
 product_id_cache_lock = threading.Lock()
-ema_values_lock = threading.Lock()
-ema_values_cache: dict[str, Any] = {"checked_at": 0.0, "key": None, "values": [], "error": None}
-EMA_VALUES_CACHE_SECONDS = 2
 status_snapshot_lock = threading.Lock()
 status_snapshot: dict[str, Any] | None = None
 trade_activity_lock = threading.Lock()
@@ -153,47 +148,12 @@ def get_dashboard_product_ids(symbols: tuple[str, ...]) -> dict[str, int]:
         return {symbol: product_id_cache[symbol] for symbol in symbols}
 
 
-def get_dashboard_ema_values(symbols: tuple[str, ...], timeframe: str) -> tuple[list[dict[str, Any]], str | None]:
-    """Calculate displayed EMA values from Delta completed mark-price candles."""
-    key = (tuple(symbols), timeframe)
-    now = time.monotonic()
-    with ema_values_lock:
-        if ema_values_cache["key"] == key and now - ema_values_cache["checked_at"] < EMA_VALUES_CACHE_SECONDS:
-            return list(ema_values_cache["values"]), ema_values_cache["error"]
-
-    def read_ema(symbol: str) -> dict[str, Any]:
-        try:
-            frame = add_ema(get_mark_candles(symbol, timeframe))
-            latest = frame.iloc[-1]
-            fast = float(latest["ema_fast"])
-            slow = float(latest["ema_slow"])
-            return {
-                "symbol": symbol,
-                "ema9": fast,
-                "ema21": slow,
-                "error": None,
-            }
-        except Exception as exc:
-            return {"symbol": symbol, "ema9": None, "ema21": None, "direction": None, "error": str(exc)}
-
-    if symbols:
-        with ThreadPoolExecutor(max_workers=min(6, len(symbols))) as pool:
-            values = list(pool.map(read_ema, symbols))
-    else:
-        values = []
-    errors = [f"{item['symbol']}: {item['error']}" for item in values if item["error"]]
-    error = "; ".join(errors) if errors else None
-    with ema_values_lock:
-        ema_values_cache.update(checked_at=time.monotonic(), key=key, values=values, error=error)
-    return values, error
-
-
 PAGE = r'''<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Delta EMA 9/21 Strategy</title>
+  <title>Delta Candle Breakout Strategy</title>
   <style>
     :root { color-scheme: light; --bg:#f7c8df; --panel:#fff4f9; --line:#e7a9c7; --muted:#79556a; --text:#321d2b; --green:#08784f; --red:#c62848; --blue:#315fba; }
     * { box-sizing:border-box; } body { margin:0; font:15px/1.5 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--text); }
@@ -231,7 +191,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta EMA 9/21 Strategy</h1><p class="sub">BTC, ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · EMA 9/21 crossover · 20-candle initial stop with fixed-distance trailing · RSI(14) targets 75/25</p></div>
+    <div><h1>Delta Candle Breakout Strategy</h1><p class="sub">BTC, ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · matched candle lows/highs · breakout of the smaller candle within the next five candles</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checking…</div></div>
   </div>
   <div class="grid">
@@ -270,10 +230,9 @@ PAGE = r'''<!doctype html>
       <div class="label">Open strategy trades</div>
       <div id="positions"><p class="note">Loading positions…</p></div>
     </section>
-    <section class="card wide ema-card">
-      <div class="label">EMA 9 and EMA 21</div>
-      <p id="emaCaption" class="note">Values from completed Delta mark-price candles.</p>
-      <div id="emaValues" class="activity-table-wrap">Loading EMA values...</div>
+    <section class="card wide">
+      <div class="label">Candle breakout entry rule</div>
+      <p class="note">Two consecutive candles qualify when their lows (long) or highs (short) are within 10% of the smaller candle’s high-to-low range. The bot watches the next five candles and enters when live mark price crosses the smaller candle’s high or low.</p>
     </section>
     <section class="card connection-card">
       <div class="connection-grid">
@@ -356,16 +315,6 @@ async function refresh() {
       : 'Unavailable';
     $('accountBalance').className = `connection-value ${hasInrBalance ? '' : 'error'}`;
     $('accountBalance').title = d.balance_error || 'Delta USD wallet balance converted at the fixed rate of ₹85 per USD.';
-    $('emaCaption').textContent = `Completed-candle values · ${d.ema_timeframe || d.timeframe || '5m'} · refreshed every 2 seconds`;
-    const emaValues = d.ema_values || [];
-    if (!emaValues.length) {
-      $('emaValues').innerHTML = `<p class="note">${escapeHtml(d.ema_error || 'No EMA values available.')}</p>`;
-    } else {
-      $('emaValues').innerHTML = `<table class="ema-table"><thead><tr><th>Segment</th><th>EMA 9</th><th>EMA 21</th></tr></thead><tbody>${emaValues.map(item => {
-        const unavailable = item.error ? 'Unavailable' : '—';
-        return `<tr title="${escapeHtml(item.error || '')}"><td>${escapeHtml(item.symbol)}</td><td class="ema-value">${item.ema9 == null ? unavailable : formatEma(item.ema9)}</td><td class="ema-value">${item.ema21 == null ? unavailable : formatEma(item.ema21)}</td></tr>`;
-      }).join('')}</tbody></table>`;
-    }
     const tradeRows = d.trade_activity || [];
     if (d.trade_activity_error) {
       $('tradeActivity').innerHTML = `<p class="error">Could not read Delta fills: ${escapeHtml(d.trade_activity_error)}</p>`;
@@ -390,7 +339,6 @@ async function refresh() {
 }
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function formatPrice(value) { const price = Number(value); return Number.isFinite(price) ? price.toFixed(2) : 'unavailable'; }
-function formatEma(value) { const price = Number(value); return Number.isFinite(price) ? price.toLocaleString('en-US', {maximumFractionDigits:8}) : 'unavailable'; }
 function formatPnl(value) { const pnl = Number(value); return Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}` : 'unavailable'; }
 function formatActivityPnl(value, currency) { const pnl = Number(value); return Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} ${currency || 'USD'}` : '—'; }
 function selectedSymbols() {
@@ -715,12 +663,10 @@ def infer_trade_reason(symbol: str, event_epoch: float,
             reason = None
         elif "position closing: rsi" in lower_message:
             reason = "RSI target reached"
-        elif "ema turned green" in lower_message or "ema was green" in lower_message:
-            reason = "EMA 9/21 turned green"
-        elif "ema turned red" in lower_message or "ema was red" in lower_message:
-            reason = "EMA 9/21 turned red"
-        elif "reversed to" in lower_message or "closed because ema was" in lower_message:
-            reason = "Position reversed after EMA 9/21 changed direction"
+        elif "breakout" in lower_message:
+            reason = "Candle breakout"
+        elif "reversed to" in lower_message:
+            reason = "Position reversed after opposite candle breakout"
         else:
             continue
         event_time = datetime.strptime(clock, "%H:%M:%S").time()
@@ -1089,14 +1035,6 @@ def build_status_snapshot() -> dict[str, Any]:
     else:
         public_ip, public_ip_error = get_public_ip()
 
-    ema_timeframe = active_timeframe if running and active_timeframe else selected_timeframe
-    ema_segment = active_segment if running and active_segment else selected_segment
-    ema_symbols = tuple(
-        symbol.strip().upper() for symbol in str(ema_segment).split(",")
-        if symbol.strip().upper() in SUPPORTED_SYMBOLS
-    )
-    ema_values, ema_error = get_dashboard_ema_values(ema_symbols, ema_timeframe)
-
     return {
         "running": running,
         "process_alive": process_alive,
@@ -1114,9 +1052,6 @@ def build_status_snapshot() -> dict[str, Any]:
         "balance_error": balance_error,
         "trade_activity": trade_activity,
         "trade_activity_error": trade_activity_error,
-        "ema_timeframe": ema_timeframe,
-        "ema_values": ema_values,
-        "ema_error": ema_error,
         "last_error": last_error,
         "supported_timeframes": list(SUPPORTED_TIMEFRAMES),
     }

@@ -1,9 +1,4 @@
-"""Delta India EMA reversal bot for ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL, and MVLL perpetuals.
-
-Signals use completed Delta mark-price candles and an EMA 9/21 crossover.
-The script only evaluates completed candles. Live order placement is disabled
-unless ENABLE_LIVE_TRADING=true is set in .env.
-"""
+"""Delta India candle-breakout bot for supported perpetual futures contracts."""
 
 from __future__ import annotations
 
@@ -38,12 +33,12 @@ API_SECRET = os.getenv("DELTA_API_SECRET", "").strip()
 LIVE_TRADING = os.getenv("ENABLE_LIVE_TRADING", "false").strip().lower() == "true"
 SUPPORTED_TIMEFRAMES = {"5m": 300, "10m": 600, "15m": 900, "30m": 1800, "1h": 3600}
 TIMEFRAME = os.getenv("TIMEFRAME", "5m").strip().lower()
-EMA_FAST_LENGTH = 9
-EMA_SLOW_LENGTH = 21
 RSI_LENGTH = 14
 RSI_LONG_TARGET = 75.0
 RSI_SHORT_TARGET = 25.0
 STOP_LOOKBACK_CANDLES = 20
+CANDLE_MATCH_FRACTION = 0.10
+BREAKOUT_WINDOW_CANDLES = 5
 TRAIL_STATE_PATH = Path(__file__).with_name(".strategy_trailing_stops.json")
 EXIT_COOLDOWN_SECONDS = 5 * 60
 EXIT_COOLDOWN_FILE = Path(__file__).with_name(".strategy_exit_cooldowns.json")
@@ -230,24 +225,17 @@ def get_mark_candles(symbol: str, timeframe: str | None = None) -> pd.DataFrame:
         frame = pd.DataFrame(aggregated)
     if frame.empty:
         raise RuntimeError(f"No completed {timeframe} candles returned for MARK:{symbol}")
-    if len(frame) < max(EMA_SLOW_LENGTH, RSI_LENGTH) + 2:
+    if len(frame) < RSI_LENGTH + 2:
         raise RuntimeError(f"Not enough completed candles for MARK:{symbol}")
     for column in ("high", "low", "close"):
         frame[column] = pd.to_numeric(frame[column], errors="raise")
     return frame.reset_index(drop=True)
 
 
-def add_ema(frame: pd.DataFrame) -> pd.DataFrame:
-    """Calculate EMA(9/21); fast above slow is long, below is short."""
+def add_rsi(frame: pd.DataFrame) -> pd.DataFrame:
+    """Calculate RSI(14) for the existing target-close rule."""
     result = frame.copy()
     close = pd.to_numeric(result["close"], errors="raise")
-    result["ema_fast"] = close.ewm(
-        span=EMA_FAST_LENGTH, adjust=False, min_periods=EMA_FAST_LENGTH
-    ).mean()
-    result["ema_slow"] = close.ewm(
-        span=EMA_SLOW_LENGTH, adjust=False, min_periods=EMA_SLOW_LENGTH
-    ).mean()
-    result["direction"] = result["ema_fast"].gt(result["ema_slow"]).map({True: 1, False: -1})
     change = close.diff()
     average_gain = change.clip(lower=0).ewm(
         alpha=1 / RSI_LENGTH, adjust=False, min_periods=RSI_LENGTH
@@ -259,7 +247,32 @@ def add_ema(frame: pd.DataFrame) -> pd.DataFrame:
     result["rsi"] = 100 - 100 / (1 + relative_strength)
     result.loc[(average_loss == 0) & (average_gain > 0), "rsi"] = 100
     result.loc[(average_loss == 0) & (average_gain == 0), "rsi"] = 50
-    return result.dropna(subset=["direction", "ema_fast", "ema_slow", "rsi"]).reset_index(drop=True)
+    return result.dropna(subset=["rsi"]).reset_index(drop=True)
+
+
+def find_candle_breakout_setup(frame: pd.DataFrame) -> dict[str, Any] | None:
+    """Find a two-candle equal-low/high setup and use the smaller candle as trigger."""
+    if len(frame) < 2:
+        return None
+    first, second = frame.iloc[-2], frame.iloc[-1]
+    first_range = float(first["high"]) - float(first["low"])
+    second_range = float(second["high"]) - float(second["low"])
+    smaller = first if first_range < second_range else second
+    smaller_range = min(first_range, second_range)
+    if smaller_range <= 0:
+        return None
+    tolerance = smaller_range * CANDLE_MATCH_FRACTION
+    long_match = abs(float(first["low"]) - float(second["low"])) <= tolerance
+    short_match = abs(float(first["high"]) - float(second["high"])) <= tolerance
+    if not long_match and not short_match:
+        return None
+    return {
+        "long_trigger": float(smaller["high"]) if long_match else None,
+        "short_trigger": float(smaller["low"]) if short_match else None,
+        "smaller_range": smaller_range,
+        "match_tolerance": tolerance,
+        "candle_time": int(second["time"]),
+    }
 
 
 def signed_request(method: str, path: str, params: dict[str, Any] | None = None,
@@ -704,12 +717,12 @@ def market_fallback_for_reversal(
 
 
 def reconcile_position(
-    contract: Contract, product_id: int, direction: int, rsi: float,
+    contract: Contract, product_id: int, direction: int | None, rsi: float,
     long_stop_level: float, short_stop_level: float,
     rsi_long_trigger: bool, rsi_short_trigger: bool,
 ) -> None:
-    """Manage EMA reversals and RSI take-profit exits for this contract."""
-    desired_sign = 1 if direction == 1 else -1
+    """Manage risk continuously and enter/reverse only on a candle breakout."""
+    desired_sign = 1 if direction == 1 else -1 if direction == -1 else 0
     if LIVE_TRADING:
         current, entry_price = get_position_details(product_id)
         if current:
@@ -730,35 +743,32 @@ def reconcile_position(
     previous = LAST_KNOWN_POSITIONS.setdefault(contract.symbol, current)
     if current != previous:
         instrument = contract.symbol.removesuffix("USD")
-        trend = "green" if direction == 1 else "red"
         if previous == 0 and current != 0:
             position_side = "long" if current > 0 else "short"
-            log_trade_event(f"{instrument} {position_side} opened at {abs(current)} lots because EMA was {trend}")
+            log_trade_event(f"{instrument} {position_side} opened at {abs(current)} lots after candle breakout")
         elif current == 0 and previous != 0:
             position_side = "long" if previous > 0 else "short"
-            log_trade_event(f"{instrument} {position_side} closed because EMA was {trend}")
+            log_trade_event(f"{instrument} {position_side} closed")
         elif previous * current < 0:
             position_side = "long" if current > 0 else "short"
-            log_trade_event(f"{instrument} reversed to {position_side} because EMA was {trend}")
+            log_trade_event(f"{instrument} reversed to {position_side} after candle breakout")
         else:
             position_side = "long" if current > 0 else "short"
-            log_trade_event(f"{instrument} {position_side} size changed to {abs(current)} lots while EMA was {trend}")
+            log_trade_event(f"{instrument} {position_side} size changed to {abs(current)} lots")
         LAST_KNOWN_POSITIONS[contract.symbol] = current
     existing_orders = get_strategy_open_orders(product_id)
     previous_sign = 0 if previous == 0 else (1 if previous > 0 else -1)
     has_pending_entry = any(not bool(order.get("reduce_only")) for order in existing_orders)
-    if (previous_sign != 0 and current == 0 and previous_sign == direction
-            and not has_pending_entry):
-        set_exit_cooldown(contract.symbol, direction)
-        log.info("%s exited; pausing entries until an EMA crossover or 5-minute timeout",
+    if previous_sign != 0 and current == 0 and not has_pending_entry:
+        set_exit_cooldown(contract.symbol, previous_sign)
+        log.info("%s exited; waiting for a new candle breakout or the 5-minute timeout",
                  contract.symbol)
 
     with EXIT_COOLDOWN_LOCK:
         cooldown = EXIT_COOLDOWNS.get(contract.symbol)
     if current == 0 and cooldown is not None:
-        cooldown_direction = int(cooldown.get("direction", direction))
         cooldown_until = float(cooldown.get("until", 0))
-        if direction != cooldown_direction or time.time() >= cooldown_until:
+        if direction is not None or time.time() >= cooldown_until:
             clear_exit_cooldown(contract.symbol)
         else:
             for order in existing_orders:
@@ -775,7 +785,7 @@ def reconcile_position(
     ORDER_KEYS_BY_SYMBOL[contract.symbol] = active_order_keys
     current_sign = 0 if current == 0 else (1 if current > 0 else -1)
 
-    if current_sign and current_sign != desired_sign:
+    if direction is not None and current_sign and current_sign != desired_sign:
         close_side = "sell" if current > 0 else "buy"
         open_side = "buy" if desired_sign == 1 else "sell"
         close_order = next((order for order in existing_orders
@@ -800,21 +810,20 @@ def reconcile_position(
         for order in reversal_orders:
             manage_pending_maker_order(contract, product_id, direction, order)
 
-        trend = "green" if direction == 1 else "red"
         instrument = contract.symbol.removesuffix("USD")
         if close_order is None:
-            log.info("%s EMA is %s; place reduce-only close limit %s lots=%d",
-                     contract.symbol, trend, close_side, abs(current))
+            log.info("%s candle breakout reversed direction; place reduce-only close limit %s lots=%d",
+                     contract.symbol, close_side, abs(current))
             place_post_only_limit_order(contract.symbol, abs(current), close_side, reduce_only=True,
                                         client_order_prefix="stbot-c")
-            log_trade_event(f"{instrument} close order pending because EMA turned {trend}")
+            log_trade_event(f"{instrument} close order pending after opposite candle breakout")
         if open_order is None:
-            log.info("%s EMA is %s; place new-side open limit %s lots=%d at the same time as close",
-                     contract.symbol, trend, open_side, contract.size)
+            log.info("%s candle breakout; place new-side open limit %s lots=%d alongside close",
+                     contract.symbol, open_side, contract.size)
             place_post_only_limit_order(contract.symbol, contract.size, open_side, reduce_only=False,
                                         client_order_prefix="stbot-c")
             position_side = "long" if desired_sign == 1 else "short"
-            log_trade_event(f"{instrument} {position_side} order pending alongside close because EMA turned {trend}")
+            log_trade_event(f"{instrument} {position_side} order pending alongside close after candle breakout")
         if not LIVE_TRADING:
             PAPER_POSITIONS[contract.symbol] = desired_sign * contract.size
         return
@@ -843,6 +852,14 @@ def reconcile_position(
                 PAPER_POSITIONS[contract.symbol] = 0
         return
 
+    if direction is None:
+        pending_entry = next((order for order in existing_orders
+                              if not bool(order.get("reduce_only"))), None)
+        if pending_entry is not None:
+            pending_direction = 1 if pending_entry.get("side") == "buy" else -1
+            manage_pending_maker_order(contract, product_id, pending_direction, pending_entry)
+        return
+
     fully_aligned = current_sign == desired_sign and abs(current) >= contract.size
     if fully_aligned:
         for order in existing_orders:
@@ -869,18 +886,17 @@ def reconcile_position(
         manage_pending_maker_order(contract, product_id, direction, pending_order)
         return
 
-    log.info("%s EMA is %s; place maker %s order %s lots=%d",
-             contract.symbol, "green" if direction == 1 else "red", action, side, lots)
+    log.info("%s candle breakout; place maker %s order %s lots=%d",
+             contract.symbol, action, side, lots)
     place_post_only_limit_order(contract.symbol, lots, side, reduce_only=reduce_only,
                                 client_order_prefix="stbot-e")
     instrument = contract.symbol.removesuffix("USD")
-    trend = "green" if direction == 1 else "red"
     if action == "open":
         position_side = "long" if direction == 1 else "short"
-        log_trade_event(f"{instrument} {position_side} order pending at {lots} lots because EMA was {trend}")
+        log_trade_event(f"{instrument} {position_side} order pending at {lots} lots after candle breakout")
     else:
         position_side = "long" if current > 0 else "short"
-        log_trade_event(f"{instrument} {position_side} close order pending because EMA was {trend}")
+        log_trade_event(f"{instrument} {position_side} close order pending")
     if not LIVE_TRADING:
         PAPER_POSITIONS[contract.symbol] = 0 if reduce_only else desired_sign * contract.size
 
@@ -891,6 +907,7 @@ def main() -> None:
     contracts: list[Contract] = []
     product_ids: dict[str, int] = {}
     last_processed: dict[str, int] = {}
+    active_setups: dict[str, dict[str, Any]] = {}
     retry_after: dict[str, float] = {}
     retry_delay: dict[str, int] = {}
 
@@ -947,7 +964,7 @@ def main() -> None:
             if time.monotonic() < retry_after.get(contract.symbol, 0):
                 return
             try:
-                candles = add_ema(get_mark_candles(contract.symbol))
+                candles = add_rsi(get_mark_candles(contract.symbol))
                 latest = candles.iloc[-1]
                 previous_rsi = float(candles.iloc[-2]["rsi"])
                 current_rsi = float(latest["rsi"])
@@ -955,24 +972,68 @@ def main() -> None:
                 long_stop_level = float(recent_candles["low"].min())
                 short_stop_level = float(recent_candles["high"].max())
                 candle_time = int(latest["time"])
+                timeframe_seconds = SUPPORTED_TIMEFRAMES[TIMEFRAME]
+                new_closed_candle = last_processed.get(contract.symbol) != candle_time
+                if new_closed_candle:
+                    candidate = find_candle_breakout_setup(candles)
+                    if candidate is not None:
+                        next_candle_start = candle_time + timeframe_seconds
+                        candidate.update({
+                            "starts_at": next_candle_start,
+                            "expires_at": next_candle_start + BREAKOUT_WINDOW_CANDLES * timeframe_seconds,
+                            "triggered": None,
+                        })
+                        active_setups[contract.symbol] = candidate
+                        log.info(
+                            "%s candle setup: lows gap <= %.8g qualifies long=%s; highs gap <= %.8g qualifies short=%s; smaller-candle range=%.8g",
+                            contract.symbol, candidate["match_tolerance"],
+                            candidate["long_trigger"], candidate["match_tolerance"],
+                            candidate["short_trigger"], candidate["smaller_range"],
+                        )
+                    last_processed[contract.symbol] = candle_time
+
+                setup = active_setups.get(contract.symbol)
+                now = time.time()
+                if setup is not None and setup["triggered"] is None and now >= setup["expires_at"]:
+                    active_setups.pop(contract.symbol, None)
+                    setup = None
+                try:
+                    mark_price = get_mark_price(contract.symbol)
+                except Exception as exc:
+                    mark_price = None
+                    log.warning("Could not read %s mark price for candle breakout check: %s", contract.symbol, exc)
+                signal_direction: int | None = setup["triggered"] if setup is not None else None
+                if setup is not None and signal_direction is None and now >= setup["starts_at"] and mark_price is not None:
+                    if setup["long_trigger"] is not None and mark_price >= setup["long_trigger"]:
+                        signal_direction = 1
+                    elif setup["short_trigger"] is not None and mark_price <= setup["short_trigger"]:
+                        signal_direction = -1
+                    if signal_direction is not None:
+                        setup["triggered"] = signal_direction
+                        side_name = "long" if signal_direction == 1 else "short"
+                        log_trade_event(
+                            f"{contract.symbol.removesuffix('USD')} {side_name} breakout: live mark price {mark_price:.8g} crossed the smaller candle level"
+                        )
                 # Reconcile each poll so maker orders are checked on a short
-                # cadence; only emit the candle summary once per completed bar.
+                # cadence. Entry signals are generated only by a live breakout.
                 reconcile_position(contract, product_ids[contract.symbol],
-                                   int(latest["direction"]), current_rsi,
+                                   signal_direction, current_rsi,
                                    long_stop_level, short_stop_level,
                                    previous_rsi < RSI_LONG_TARGET <= current_rsi,
                                    previous_rsi > RSI_SHORT_TARGET >= current_rsi)
+                if setup is not None and setup["triggered"] is not None:
+                    current_position = get_position(product_ids[contract.symbol])
+                    if current_position * int(setup["triggered"]) > 0:
+                        active_setups.pop(contract.symbol, None)
                 had_error = contract.symbol in retry_delay
                 retry_delay.pop(contract.symbol, None)
                 retry_after.pop(contract.symbol, None)
                 if had_error:
                     report_status("OK", f"Recovered; monitoring {contract.symbol}")
-                if last_processed.get(contract.symbol) != candle_time:
-                    last_processed[contract.symbol] = candle_time
-                    log.info("%s close=%s ema9=%s ema21=%s rsi14=%s stop20_low=%s stop20_high=%s -> %s", contract.symbol,
-                             latest["close"], latest["ema_fast"], latest["ema_slow"], latest["rsi"],
-                             long_stop_level, short_stop_level,
-                             "LONG (green)" if int(latest["direction"]) == 1 else "SHORT (red)")
+                if new_closed_candle:
+                    log.info("%s completed candle close=%s rsi14=%.2f stop20_low=%s stop20_high=%s",
+                             contract.symbol, latest["close"], current_rsi,
+                             long_stop_level, short_stop_level)
             except Exception as exc:
                 log.exception("Problem processing %s", contract.symbol)
                 delay = min(retry_delay.get(contract.symbol, 1) * 2, 60)
