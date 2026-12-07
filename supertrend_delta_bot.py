@@ -84,6 +84,17 @@ def log_trade_event(message: str) -> None:
     log.info("TRADE_EVENT|%s|%s", event_time, message)
 
 
+def make_client_order_id(prefix: str, symbol: str) -> str:
+    """Create Delta-compatible IDs while keeping the epoch parseable for retries."""
+    parts = [prefix, symbol, str(int(time.time()))]
+    base = "-".join(parts)
+    suffix_length = min(6, max(0, 32 - len(base) - 1))
+    client_order_id = f"{base}-{uuid.uuid4().hex[:suffix_length]}" if suffix_length else base
+    if len(client_order_id) > 32:
+        raise ValueError(f"client_order_id exceeds Delta's 32-character limit: {client_order_id}")
+    return client_order_id
+
+
 def save_exit_cooldowns_locked() -> None:
     temporary_path = EXIT_COOLDOWN_FILE.with_suffix(".tmp")
     temporary_path.write_text(json.dumps(EXIT_COOLDOWNS), encoding="utf-8")
@@ -395,7 +406,7 @@ def place_rolling_candle_stop(contract: Contract, product_id: int, position: int
         "stop_trigger_method": "mark_price",
         "reduce_only": True,
         "time_in_force": "gtc",
-        "client_order_id": f"stsl-{contract.symbol}-{int(time.time())}-{uuid.uuid4().hex[:5]}",
+        "client_order_id": make_client_order_id("stsl", contract.symbol),
     }
     data = signed_request("POST", "/v2/orders", body_obj=payload)
     result = data.get("result", data)
@@ -586,7 +597,7 @@ def place_post_only_limit_order(
         "time_in_force": "gtc",
         "post_only": True,
         "reduce_only": reduce_only,
-        "client_order_id": f"{client_order_prefix}-{symbol}-{int(time.time())}-{uuid.uuid4().hex[:6]}",
+        "client_order_id": make_client_order_id(client_order_prefix, symbol),
     }
     if not LIVE_TRADING:
         log.warning("PAPER MODE: would place post-only %s %s lots=%d price=%s reduce_only=%s",
@@ -623,7 +634,7 @@ def place_market_order(symbol: str, lots: int, side: str, reduce_only: bool = Fa
         "side": side,
         "order_type": "market_order",
         "reduce_only": reduce_only,
-        "client_order_id": f"stbot-m-{symbol}-{int(time.time())}-{uuid.uuid4().hex[:4]}",
+        "client_order_id": make_client_order_id("stbot-m", symbol),
     }
     if not LIVE_TRADING:
         log.warning("PAPER MODE: would use market fallback %s %s lots=%d reduce_only=%s",
@@ -645,7 +656,11 @@ def order_age_seconds(order: dict[str, Any]) -> float | None:
         timestamp = float(created)
     except (TypeError, ValueError):
         try:
-            timestamp = float(str(order.get("client_order_id", "")).split("-")[2])
+            parts = str(order.get("client_order_id", "")).split("-")
+            timestamp_text = next((part for part in reversed(parts) if len(part) == 10 and part.isdigit()), None)
+            if timestamp_text is None:
+                return None
+            timestamp = float(timestamp_text)
         except (IndexError, TypeError, ValueError):
             return None
     if timestamp > 1e14:  # Delta order timestamps are microseconds.
