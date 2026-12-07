@@ -36,8 +36,8 @@ API_BASE = os.getenv("DELTA_API_BASE", "https://api.india.delta.exchange").rstri
 API_KEY = os.getenv("DELTA_API_KEY", "").strip()
 API_SECRET = os.getenv("DELTA_API_SECRET", "").strip()
 LIVE_TRADING = os.getenv("ENABLE_LIVE_TRADING", "false").strip().lower() == "true"
-SUPPORTED_TIMEFRAMES = {"1m": 60, "3m": 180, "5m": 300, "15m": 900, "30m": 1800, "1h": 3600}
-TIMEFRAME = os.getenv("TIMEFRAME", "1m").strip().lower()
+SUPPORTED_TIMEFRAMES = {"5m": 300, "10m": 600, "15m": 900, "30m": 1800, "1h": 3600}
+TIMEFRAME = os.getenv("TIMEFRAME", "5m").strip().lower()
 EMA_FAST_LENGTH = 9
 EMA_SLOW_LENGTH = 21
 RSI_LENGTH = 14
@@ -186,8 +186,12 @@ def get_mark_candles(symbol: str, timeframe: str | None = None) -> pd.DataFrame:
     if timeframe not in SUPPORTED_TIMEFRAMES:
         raise ValueError(f"Unsupported timeframe: {timeframe}")
     now = int(time.time())
+    # Delta has no native 10-minute candle resolution. Build each 10m bar from
+    # its two aligned 5m mark-price candles instead.
+    source_timeframe = "5m" if timeframe == "10m" else timeframe
+    source_seconds = SUPPORTED_TIMEFRAMES[source_timeframe]
     params = {
-        "resolution": timeframe,
+        "resolution": source_timeframe,
         "symbol": f"MARK:{symbol}",
         "start": now - CANDLE_LIMIT * SUPPORTED_TIMEFRAMES[timeframe],
         "end": now,
@@ -200,8 +204,31 @@ def get_mark_candles(symbol: str, timeframe: str | None = None) -> pd.DataFrame:
     frame = pd.DataFrame(candles)
     frame = frame.sort_values("time").drop_duplicates("time").reset_index(drop=True)
     # Delta timestamps candle opening time in Unix seconds. Only use bars whose
-    # full selected candle interval has elapsed, avoiding intrabar signals.
-    frame = frame[frame["time"].astype(int) + SUPPORTED_TIMEFRAMES[timeframe] <= now].copy()
+    # full candle interval has elapsed, avoiding intrabar signals.
+    frame["time"] = pd.to_numeric(frame["time"], errors="raise").astype("int64")
+    frame = frame[frame["time"] + source_seconds <= now].copy()
+    if timeframe == "10m":
+        for column in ("open", "high", "low", "close"):
+            frame[column] = pd.to_numeric(frame[column], errors="raise")
+        frame["bucket"] = (frame["time"] // 600) * 600
+        aggregated: list[dict[str, Any]] = []
+        for bucket, group in frame.groupby("bucket", sort=True):
+            group = group.sort_values("time")
+            if group["time"].tolist() != [int(bucket), int(bucket) + 300]:
+                continue
+            row: dict[str, Any] = {
+                "time": int(bucket),
+                "open": float(group.iloc[0]["open"]),
+                "high": float(group["high"].max()),
+                "low": float(group["low"].min()),
+                "close": float(group.iloc[-1]["close"]),
+            }
+            if "volume" in group:
+                row["volume"] = pd.to_numeric(group["volume"], errors="coerce").fillna(0).sum()
+            aggregated.append(row)
+        frame = pd.DataFrame(aggregated)
+    if frame.empty:
+        raise RuntimeError(f"No completed {timeframe} candles returned for MARK:{symbol}")
     if len(frame) < max(EMA_SLOW_LENGTH, RSI_LENGTH) + 2:
         raise RuntimeError(f"Not enough completed candles for MARK:{symbol}")
     for column in ("high", "low", "close"):

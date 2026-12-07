@@ -64,7 +64,9 @@ restart_at = 0.0
 last_bot_launch_at = 0.0
 active_timeframe: str | None = None
 active_segment: str | None = None
-selected_timeframe = os.getenv("TIMEFRAME", "1m").strip().lower()
+selected_timeframe = os.getenv("TIMEFRAME", "5m").strip().lower()
+if selected_timeframe not in SUPPORTED_TIMEFRAMES:
+    selected_timeframe = "5m"
 selected_segment = os.getenv("TRADE_SYMBOLS", "ETHUSD,SOLUSD,XRPUSD,BNBUSD,XAUTUSD,SNDKBUSD,SOXLBUSD,MVLLBUSD").strip().upper()
 selected_sizes = {
     "ETH_SIZE": int(os.getenv("ETH_SIZE", "1")),
@@ -238,7 +240,7 @@ PAGE = r'''<!doctype html>
       <p id="live" class="note"></p>
       <div style="margin-top:18px">
         <label for="timeframe" class="label">Timeframe</label><br>
-        <select id="timeframe"><option>1m</option><option>3m</option><option>5m</option><option>15m</option><option>30m</option><option>1h</option></select>
+        <select id="timeframe"><option>5m</option><option>10m</option><option>15m</option><option>30m</option><option>1h</option></select>
         <div class="label" style="margin-top:10px">Trading segments</div>
         <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:6px">
           <label><input id="selectAllSegments" type="checkbox" style="width:16px"> Select all</label>
@@ -353,7 +355,7 @@ async function refresh() {
       : 'Unavailable';
     $('accountBalance').className = `connection-value ${hasInrBalance ? '' : 'error'}`;
     $('accountBalance').title = d.balance_error || 'Delta USD wallet balance converted at the fixed rate of ₹85 per USD.';
-    $('emaCaption').textContent = `Completed-candle values · ${d.ema_timeframe || d.timeframe || '1m'} · refreshed every 2 seconds`;
+    $('emaCaption').textContent = `Completed-candle values · ${d.ema_timeframe || d.timeframe || '5m'} · refreshed every 2 seconds`;
     const emaValues = d.ema_values || [];
     if (!emaValues.length) {
       $('emaValues').innerHTML = `<p class="note">${escapeHtml(d.ema_error || 'No EMA values available.')}</p>`;
@@ -588,7 +590,8 @@ def adopt_existing_bot() -> None:
     bot_pid = existing_pid
     strategy_requested_running = True
     strategy_environment = os.environ.copy()
-    active_timeframe = selected_timeframe = strategy_environment.get("TIMEFRAME", "1m").strip().lower()
+    active_timeframe = strategy_environment.get("TIMEFRAME", "5m").strip().lower()
+    selected_timeframe = active_timeframe if active_timeframe in SUPPORTED_TIMEFRAMES else "5m"
     active_segment = selected_segment = strategy_environment.get(
         "TRADE_SYMBOLS", selected_segment
     ).strip().upper()
@@ -1228,7 +1231,7 @@ def start():
     if not LIVE_TRADING:
         return jsonify(error="Live trading is disabled. Set ENABLE_LIVE_TRADING=true in .env, then restart the dashboard."), 409
     body = request.get_json(silent=True) or {}
-    timeframe = str(body.get("timeframe", "1m")).lower()
+    timeframe = str(body.get("timeframe", "5m")).lower()
     segment = str(body.get("segment", selected_segment)).upper()
     if timeframe not in SUPPORTED_TIMEFRAMES:
         return jsonify(error=f"Choose one of: {', '.join(SUPPORTED_TIMEFRAMES)}."), 400
