@@ -32,8 +32,10 @@ from macd_delta_bot import (  # noqa: E402
     SUPPORTED_TIMEFRAMES,
     cancel_order,
     get_position,
+    get_position_details,
     get_product_id,
     get_mark_price,
+    get_mark_candles,
     get_strategy_open_orders,
     order_age_seconds,
     place_post_only_limit_order,
@@ -83,6 +85,9 @@ product_id_cache: dict[str, int] = {}
 product_id_cache_lock = threading.Lock()
 status_snapshot_lock = threading.Lock()
 status_snapshot: dict[str, Any] | None = None
+target_candle_cache_lock = threading.Lock()
+target_candle_cache: dict[tuple[str, str], tuple[float, float, float]] = {}
+TARGET_CANDLE_CACHE_SECONDS = 15
 trade_activity_lock = threading.Lock()
 trade_activity_cache: dict[str, Any] = {"checked_at": 0.0, "rows": [], "error": None}
 TRADE_ACTIVITY_CACHE_SECONDS = 10
@@ -298,10 +303,13 @@ async function refresh() {
       const manualCloseText = manualClose ? `<small class="pending-order">MAKER CLOSE · REPRICE ${manualClose.reprice_attempts}/10 · ${formatPrice(manualClose.limit_price)} USD</small>` : '';
       const pnlText = formatPnl(p.unrealized_pnl);
       const currentPriceText = p.mark_price == null ? 'Unavailable' : `${formatPrice(p.mark_price)} USD`;
+      const entryPriceText = p.entry_price == null ? 'Unavailable' : `${formatPrice(p.entry_price)} USD`;
+      const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
+      const candleTargetText = p.candle_target == null ? 'Not active' : `${formatPrice(p.candle_target)} USD`;
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
       const closeColor = p.size > 0 ? 'close-long' : 'close-short';
       const closeLabel = manualClose ? 'Cancel maker close' : 'Close trade';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade ${closeColor}" onclick="closeTrade('${p.symbol}', ${Boolean(manualClose)})">${closeLabel}</button></div><div class="open-trade-details">Running price (mark): ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Fixed SL: ${stopText}</div>${pendingText}${manualCloseText}</div>`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade ${closeColor}" onclick="closeTrade('${p.symbol}', ${Boolean(manualClose)})">${closeLabel}</button></div><div class="open-trade-details">Entry price: ${entryPriceText}<br>Running price (mark): ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Fixed SL: ${stopText}<br>1:3 target: ${riskTargetText}<br>35-candle target: ${candleTargetText}</div>${pendingText}${manualCloseText}</div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -925,6 +933,33 @@ def get_open_orders(product_id: int) -> list[dict[str, Any]]:
     return data.get("result", [])
 
 
+def get_35_candle_target(symbol: str, timeframe: str, position_size: int,
+                         entry_price: float | None) -> float | None:
+    """Return the active favorable 35-candle extreme used by the bot."""
+    if not position_size or entry_price is None:
+        return None
+    key = (symbol, timeframe)
+    now = time.monotonic()
+    with target_candle_cache_lock:
+        cached = target_candle_cache.get(key)
+    if cached is None or now - cached[0] >= TARGET_CANDLE_CACHE_SECONDS:
+        try:
+            candles = get_mark_candles(symbol, timeframe).tail(35)
+            high = float(candles["high"].max())
+            low = float(candles["low"].min())
+        except Exception:
+            return None
+        cached = (now, high, low)
+        with target_candle_cache_lock:
+            target_candle_cache[key] = cached
+    target = cached[1] if position_size > 0 else cached[2]
+    if position_size > 0 and target > entry_price:
+        return target
+    if position_size < 0 and target < entry_price:
+        return target
+    return None
+
+
 @app.get("/")
 def index():
     return PAGE
@@ -963,10 +998,11 @@ def build_status_snapshot() -> dict[str, Any]:
                 margined = get_margined_positions(list(product_ids.values()))
             except Exception:
                 margined = {}
+            target_timeframe = active_timeframe or selected_timeframe
 
             def read_symbol(symbol: str) -> dict[str, Any]:
                 product_id = product_ids[symbol]
-                position_size = get_position(product_id)
+                position_size, entry_price = get_position_details(product_id)
                 try:
                     mark_price = get_mark_price(symbol) if position_size else None
                 except Exception:
@@ -1005,9 +1041,22 @@ def build_status_snapshot() -> dict[str, Any]:
                         if candidate not in (None, "", "0", "0.0"):
                             stop_loss = str(candidate)
                             break
+                risk_reward_target = None
+                if position_size and entry_price is not None and stop_loss not in (None, "unavailable"):
+                    try:
+                        stop_value = float(stop_loss)
+                        risk_distance = abs(entry_price - stop_value)
+                        if risk_distance > 0:
+                            risk_reward_target = entry_price + (3 * risk_distance * (1 if position_size > 0 else -1))
+                    except (TypeError, ValueError):
+                        pass
+                candle_target = get_35_candle_target(symbol, target_timeframe, position_size, entry_price)
                 margin_position = margined.get(symbol, {})
                 return {"symbol": symbol, "size": position_size,
+                        "entry_price": entry_price,
                         "mark_price": mark_price,
+                        "risk_reward_target": risk_reward_target,
+                        "candle_target": candle_target,
                         "pending_order": pending_order,
                         "manual_close_order": manual_close_order,
                         "unrealized_pnl": margin_position.get("unrealized_pnl"),
