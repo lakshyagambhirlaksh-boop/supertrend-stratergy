@@ -19,9 +19,9 @@ from dotenv import load_dotenv
 load_dotenv()
 
 ROOT = Path(__file__).resolve().parent
-BOT_PATH = ROOT / "supertrend_delta_bot.py"
-PID_PATH = Path("/tmp/delta_supertrend_bot.pid")
-LOG_PATH = Path("/tmp/delta_supertrend_bot.log")
+BOT_PATH = ROOT / "macd_delta_bot.py"
+PID_PATH = Path("/tmp/delta_macd_bot.pid")
+LOG_PATH = Path("/tmp/delta_macd_bot.log")
 TIMEFRAMES = ("5m", "10m", "15m", "30m", "1h")
 TRADE_SYMBOLS = ("BTCUSD", "ETHUSD", "SOLUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
 POSITIONS_SYMBOLS = TRADE_SYMBOLS
@@ -76,7 +76,7 @@ def _load_secrets_into_environment() -> None:
 
 _load_secrets_into_environment()
 
-import supertrend_delta_bot as bot  # noqa: E402
+import macd_delta_bot as bot  # noqa: E402
 
 
 def _read_pid() -> int | None:
@@ -85,7 +85,7 @@ def _read_pid() -> int | None:
         os.kill(pid, 0)
         # Guard against stale PID files and a PID reused by another Cloud process.
         command = Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ")
-        if b"supertrend_delta_bot.py" not in command:
+        if b"macd_delta_bot.py" not in command:
             PID_PATH.unlink(missing_ok=True)
             return None
         return pid

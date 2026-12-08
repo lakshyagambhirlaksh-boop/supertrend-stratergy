@@ -24,7 +24,7 @@ import requests
 
 load_dotenv()
 
-from supertrend_delta_bot import (  # noqa: E402
+from macd_delta_bot import (  # noqa: E402
     API_KEY,
     API_SECRET,
     API_BASE,
@@ -42,7 +42,7 @@ from supertrend_delta_bot import (  # noqa: E402
 )
 
 ROOT = Path(__file__).resolve().parent
-BOT_PATH = ROOT / "supertrend_delta_bot.py"
+BOT_PATH = ROOT / "macd_delta_bot.py"
 LOG_PATH = ROOT / "strategy.log"
 HOST = os.getenv("DASHBOARD_HOST", "127.0.0.1")
 PORT = int(os.getenv("DASHBOARD_PORT", "8765"))
@@ -50,7 +50,7 @@ SUPPORTED_SYMBOLS = ("BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "XAUTUSD"
 SUPPORTED_SEGMENTS = {",".join(c) for size in range(1, len(SUPPORTED_SYMBOLS) + 1) for c in combinations(SUPPORTED_SYMBOLS, size)}
 
 app = Flask(__name__)
-log = logging.getLogger("delta-supertrend-dashboard")
+log = logging.getLogger("delta-macd-dashboard")
 state_lock = threading.Lock()
 bot_process: subprocess.Popen[str] | None = None
 bot_pid: int | None = None
