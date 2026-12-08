@@ -355,11 +355,12 @@ def get_best_quote(symbol: str, side: str) -> str:
     bid_ticks = (Decimal(str(best_bid)) / tick).to_integral_value(rounding=ROUND_FLOOR)
     ask_ticks = (Decimal(str(best_ask)) / tick).to_integral_value(rounding=ROUND_CEILING)
     if side == "buy":
-        # Keep the buy at or below the bid, and at least one tick below the ask.
-        price_ticks = min(bid_ticks, ask_ticks - 1)
+        # Rest one tick below the bid to leave room for quotes moving between
+        # the book read and Delta's post-only validation.
+        price_ticks = min(bid_ticks - 1, ask_ticks - 1)
     else:
-        # Keep the sell at or above the ask, and at least one tick above the bid.
-        price_ticks = max(ask_ticks, bid_ticks + 1)
+        # Rest one tick above the ask for the same race-condition protection.
+        price_ticks = max(ask_ticks + 1, bid_ticks + 1)
     if price_ticks <= 0:
         raise RuntimeError(f"Delta returned an invalid passive quote for {symbol} {side}")
     return format(price_ticks * tick, "f")
@@ -581,7 +582,7 @@ def place_post_only_limit_order(
         log.warning("PAPER MODE: would place post-only %s %s lots=%d price=%s reduce_only=%s",
                     symbol, side, lots, limit_price, reduce_only)
         return None
-    for attempt in range(4):
+    for attempt in range(10):
         payload["limit_price"] = limit_price
         try:
             data = signed_request("POST", "/v2/orders", body_obj=payload)
@@ -590,7 +591,7 @@ def place_post_only_limit_order(
                      result.get("id"), symbol, side, lots, limit_price, result.get("state"))
             return limit_price
         except RuntimeError as exc:
-            if "immediate_execution_post_only" not in str(exc) or attempt == 3:
+            if "immediate_execution_post_only" not in str(exc) or attempt == 9:
                 raise
             tick = get_product_tick_size(symbol)
             quote = Decimal(get_best_quote(symbol, side))
@@ -605,7 +606,7 @@ def place_post_only_limit_order(
             else:
                 price_ticks = price_ticks.to_integral_value(rounding=ROUND_CEILING) + 1
             limit_price = format(price_ticks * tick, "f")
-            log.warning("Delta rejected a marketable post-only %s for %s; retrying farther from the market at %s (attempt %d/3)",
+            log.warning("Delta rejected a post-only %s for %s; retrying farther from the market at %s (retry %d/9)",
                         side, symbol, limit_price, attempt + 1)
 
 
