@@ -4,7 +4,7 @@ This bot trades Delta India perpetual futures from completed mark-price candles.
 
 - MACD uses the standard 12/26/9 lengths. A bullish crossover is a long signal; a bearish crossover is a short signal.
 - The signal also needs a Bollinger middle-line cross. Bollinger uses a 20-period simple moving average as its middle line. Only the immediately preceding completed candle counts: it must cross and close across the middle line in the same direction as the MACD crossover. The bot enters on the completed MACD crossover candle when this prior-candle condition is met; otherwise it ignores the crossover.
-- The stop is fixed at entry: the lowest low of the previous two completed candles for a long, or the highest high for a short. It does not trail.
+- The stop is fixed at entry: 0.15% below the lowest low of the previous two completed candles for a long, or 0.15% above the highest high for a short. It does not trail. The buffered stop distance is used for the 3R target.
 - RSI(14) remains an exit rule: a long exits on an upward RSI 75 cross and a short on a downward RSI 25 cross. The bot also has a 3R target and a price target at the highest high (long) or lowest low (short) across the last 35 completed candles on the selected timeframe. The first exit condition reached submits a reduce-only close. A candle-extreme target is used only when it is on the profitable side of entry. After an exit, it waits for a new confirmed MACD/BB signal or five minutes before entering again.
 
 The dashboard offers BTCUSD, ETHUSD, SOLUSD, XRPUSD, BNBUSD, XAUTUSD, SNDKBUSD, SOXLBUSD, and MVLLBUSD. **Select all** is on by default.

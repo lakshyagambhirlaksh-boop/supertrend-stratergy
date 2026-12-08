@@ -42,6 +42,7 @@ MACD_SLOW_LENGTH = 26
 MACD_SIGNAL_LENGTH = 9
 BOLLINGER_LENGTH = 20
 CANDLE_STOP_LOOKBACK = 2
+STOP_BUFFER_PERCENT = 0.15
 CANDLE_TARGET_LOOKBACK = 35
 STOP_STATE_PATH = Path(__file__).with_name(".strategy_trailing_stops.json")
 EXIT_COOLDOWN_SECONDS = 5 * 60
@@ -474,7 +475,8 @@ def sync_fixed_two_candle_stop(
         elif state_matches_position and state.get("stop_price") is not None:
             stop_price = float(state["stop_price"])
         else:
-            stop_price = initial_level
+            buffer_multiplier = 1 - STOP_BUFFER_PERCENT / 100 if position > 0 else 1 + STOP_BUFFER_PERCENT / 100
+            stop_price = initial_level * buffer_multiplier
             if position > 0 and stop_price >= entry_price:
                 stop_price = entry_price - tick
             elif position < 0 and stop_price <= entry_price:
