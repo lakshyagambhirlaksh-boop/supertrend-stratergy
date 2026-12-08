@@ -1,10 +1,11 @@
-# Delta Candle Breakout Strategy
+# Delta MACD Strategy
 
-This bot trades Delta India perpetual futures using a two-candle breakout setup on completed mark-price candles. Choose `5m`, `10m`, `15m`, `30m`, or `1h`. Delta does not provide native 10-minute candles, so the bot combines pairs of completed 5-minute candles for that selection.
+This bot trades Delta India perpetual futures from completed mark-price candles. Choose `5m`, `10m`, `15m`, `30m`, or `1h`. Delta does not provide native 10-minute candles, so the bot combines pairs of completed 5-minute candles for that selection.
 
-- Compare each pair of consecutive completed candles. Their lows qualify for a long setup, or their highs qualify for a short setup, when the gap between them is no more than 10% of the smaller candle's high-to-low range.
-- The smaller candle in the pair sets the breakout level. Within the next five candles, a live mark price crossing above its high triggers a long; crossing below its low triggers a short. The bot checks live mark price every two seconds.
-- The stop starts at the lower low of the matched pair for a long, or the higher high for a short. The entry-to-initial-stop distance is 1R and is used for the existing fixed-distance trailing behavior. The bot exits on the RSI(14) threshold (long at RSI 75, short at RSI 25), and also has two price targets: 3R and the highest high (long) or lowest low (short) across the last 35 completed candles on the selected timeframe. The first exit condition reached submits a reduce-only close. A candle-extreme target is used only when it is on the profitable side of entry. After an exit, it waits for a new candle breakout or five minutes before entering again.
+- MACD uses the standard 12/26/9 lengths. A bullish crossover is a long signal; a bearish crossover is a short signal.
+- The signal also needs a Bollinger middle-line cross. Bollinger uses a 20-period simple moving average as its middle line. A matching-direction candle close cross may be in either of the two completed candles before the MACD crossover, the crossover candle, or either of the next two completed candles. If the confirmation comes after the MACD cross, the bot waits for that candle to close before entering. Without confirmation in this five-candle window, it discards the signal.
+- The stop is fixed at entry: the lowest low of the previous two completed candles for a long, or the highest high for a short. It does not trail.
+- RSI(14) remains an exit rule: a long exits on an upward RSI 75 cross and a short on a downward RSI 25 cross. The bot also has a 3R target and a price target at the highest high (long) or lowest low (short) across the last 35 completed candles on the selected timeframe. The first exit condition reached submits a reduce-only close. A candle-extreme target is used only when it is on the profitable side of entry. After an exit, it waits for a new confirmed MACD/BB signal or five minutes before entering again.
 
 The dashboard offers BTCUSD, ETHUSD, SOLUSD, XRPUSD, BNBUSD, XAUTUSD, SNDKBUSD, SOXLBUSD, and MVLLBUSD. **Select all** is on by default.
 
@@ -27,7 +28,7 @@ python .\dashboard.py
 
 Open `http://127.0.0.1:8765`. The dashboard is bound to localhost by default. For VPS access, use an SSH tunnel rather than exposing the unauthenticated control page publicly.
 
-For an open long, the bot starts with a separate reduce-only stop-market order at the lower low of its matched pair; for a short, at the higher high. The distance from entry to that initial stop becomes the trailing distance: as price moves favorably, the stop follows the best observed mark price by that same number of points and never loosens. Trailing state persists across bot restarts. After a target or stop exit, that segment waits for a new qualifying candle breakout or five minutes, whichever comes first, before entering again.
+For an open long, the bot places a separate reduce-only stop-market order at the lower low of the prior two candles; for a short, at the higher high. The stop level is fixed for that position, and its entry-to-stop distance is used to calculate the 3R target. Stop state persists across bot restarts. After a target or stop exit, that segment waits for a new MACD/BB signal or five minutes, whichever comes first, before entering again.
 
 The dashboard saves timeframe, segment selection, and shared lot size into `.env`. It retries temporary bot errors, but trading pauses while the exchange or API is unavailable.
 

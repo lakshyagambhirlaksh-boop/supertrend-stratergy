@@ -1,4 +1,4 @@
-"""Delta India candle-breakout bot for supported perpetual futures contracts."""
+"""Delta India MACD crossover bot for supported perpetual futures contracts."""
 
 from __future__ import annotations
 
@@ -37,11 +37,13 @@ RSI_LENGTH = 14
 RSI_LONG_TARGET = 75.0
 RSI_SHORT_TARGET = 25.0
 RISK_REWARD_TARGET = 3.0
-STOP_LOOKBACK_CANDLES = 20
+MACD_FAST_LENGTH = 12
+MACD_SLOW_LENGTH = 26
+MACD_SIGNAL_LENGTH = 9
+BOLLINGER_LENGTH = 20
+CANDLE_STOP_LOOKBACK = 2
 CANDLE_TARGET_LOOKBACK = 35
-CANDLE_MATCH_FRACTION = 0.10
-BREAKOUT_WINDOW_CANDLES = 5
-TRAIL_STATE_PATH = Path(__file__).with_name(".strategy_trailing_stops.json")
+STOP_STATE_PATH = Path(__file__).with_name(".strategy_trailing_stops.json")
 EXIT_COOLDOWN_SECONDS = 5 * 60
 EXIT_COOLDOWN_FILE = Path(__file__).with_name(".strategy_exit_cooldowns.json")
 CANDLE_LIMIT = 500
@@ -61,12 +63,12 @@ except (OSError, json.JSONDecodeError):
     pass
 ORDER_REPRICE_ATTEMPTS: dict[str, int] = {}
 ORDER_KEYS_BY_SYMBOL: dict[str, set[str]] = {}
-TRAIL_STATE_LOCK = threading.Lock()
+STOP_STATE_LOCK = threading.Lock()
 try:
-    loaded_trail_state = json.loads(TRAIL_STATE_PATH.read_text(encoding="utf-8"))
-    TRAIL_STATE: dict[str, dict[str, float | int]] = loaded_trail_state if isinstance(loaded_trail_state, dict) else {}
+    loaded_stop_state = json.loads(STOP_STATE_PATH.read_text(encoding="utf-8"))
+    STOP_STATE: dict[str, dict[str, float | int | str]] = loaded_stop_state if isinstance(loaded_stop_state, dict) else {}
 except (OSError, json.JSONDecodeError):
-    TRAIL_STATE = {}
+    STOP_STATE = {}
 
 logging.basicConfig(
     level=logging.INFO,
@@ -262,31 +264,42 @@ def add_rsi(frame: pd.DataFrame) -> pd.DataFrame:
     return result.dropna(subset=["rsi"]).reset_index(drop=True)
 
 
-def find_candle_breakout_setup(frame: pd.DataFrame) -> dict[str, Any] | None:
-    """Find a two-candle equal-low/high setup and use the smaller candle as trigger."""
-    if len(frame) < 2:
+def add_macd_bollinger(frame: pd.DataFrame) -> pd.DataFrame:
+    """Add MACD(12,26,9) and the 20-period Bollinger middle SMA."""
+    result = frame.copy()
+    close = pd.to_numeric(result["close"], errors="raise")
+    fast = close.ewm(span=MACD_FAST_LENGTH, adjust=False).mean()
+    slow = close.ewm(span=MACD_SLOW_LENGTH, adjust=False).mean()
+    result["macd"] = fast - slow
+    result["macd_signal"] = result["macd"].ewm(span=MACD_SIGNAL_LENGTH, adjust=False).mean()
+    result["bb_mid"] = close.rolling(BOLLINGER_LENGTH, min_periods=BOLLINGER_LENGTH).mean()
+    return result.dropna(subset=["macd", "macd_signal", "bb_mid"]).reset_index(drop=True)
+
+
+def macd_cross_direction(frame: pd.DataFrame, index: int = -1) -> int | None:
+    """Return +1 for a completed bullish cross, -1 for bearish, else None."""
+    resolved = index if index >= 0 else len(frame) + index
+    if resolved < 1 or resolved >= len(frame):
         return None
-    first, second = frame.iloc[-2], frame.iloc[-1]
-    first_range = float(first["high"]) - float(first["low"])
-    second_range = float(second["high"]) - float(second["low"])
-    smaller = first if first_range < second_range else second
-    smaller_range = min(first_range, second_range)
-    if smaller_range <= 0:
+    previous, current = frame.iloc[resolved - 1], frame.iloc[resolved]
+    if float(previous["macd"]) <= float(previous["macd_signal"]) and float(current["macd"]) > float(current["macd_signal"]):
+        return 1
+    if float(previous["macd"]) >= float(previous["macd_signal"]) and float(current["macd"]) < float(current["macd_signal"]):
+        return -1
+    return None
+
+
+def bollinger_mid_cross_direction(frame: pd.DataFrame, index: int = -1) -> int | None:
+    """Return the direction of a completed close crossing the BB middle SMA."""
+    resolved = index if index >= 0 else len(frame) + index
+    if resolved < 1 or resolved >= len(frame):
         return None
-    tolerance = smaller_range * CANDLE_MATCH_FRACTION
-    long_match = abs(float(first["low"]) - float(second["low"])) <= tolerance
-    short_match = abs(float(first["high"]) - float(second["high"])) <= tolerance
-    if not long_match and not short_match:
-        return None
-    return {
-        "long_trigger": float(smaller["high"]) if long_match else None,
-        "short_trigger": float(smaller["low"]) if short_match else None,
-        "long_stop": min(float(first["low"]), float(second["low"])) if long_match else None,
-        "short_stop": max(float(first["high"]), float(second["high"])) if short_match else None,
-        "smaller_range": smaller_range,
-        "match_tolerance": tolerance,
-        "candle_time": int(second["time"]),
-    }
+    previous, current = frame.iloc[resolved - 1], frame.iloc[resolved]
+    if float(previous["close"]) <= float(previous["bb_mid"]) and float(current["close"]) > float(current["bb_mid"]):
+        return 1
+    if float(previous["close"]) >= float(previous["bb_mid"]) and float(current["close"]) < float(current["bb_mid"]):
+        return -1
+    return None
 
 
 def signed_request(method: str, path: str, params: dict[str, Any] | None = None,
@@ -387,7 +400,7 @@ def get_strategy_open_stops(product_id: int) -> list[dict[str, Any]]:
             and order.get("stop_order_type") == "stop_loss_order"]
 
 
-def rolling_candle_stop_price(symbol: str, position: int, level: float) -> str:
+def stop_price_to_tick(symbol: str, position: int, level: float) -> str:
     """Round a stop level to a valid Delta price tick."""
     tick = get_product_tick_size(symbol)
     ticks = Decimal(str(level)) / tick
@@ -395,7 +408,7 @@ def rolling_candle_stop_price(symbol: str, position: int, level: float) -> str:
     return format(ticks.to_integral_value(rounding=rounding) * tick, "f")
 
 
-def place_rolling_candle_stop(contract: Contract, product_id: int, position: int, price: str) -> None:
+def place_two_candle_stop(contract: Contract, product_id: int, position: int, price: str) -> None:
     side = "sell" if position > 0 else "buy"
     payload = {
         "product_id": product_id,
@@ -411,34 +424,33 @@ def place_rolling_candle_stop(contract: Contract, product_id: int, position: int
     }
     data = signed_request("POST", "/v2/orders", body_obj=payload)
     result = data.get("result", data)
-    log.warning("Placed reduce-only matched-candle trailing stop id=%s %s %s lots=%d at %s",
+    log.warning("Placed reduce-only fixed two-candle stop id=%s %s %s lots=%d at %s",
                 result.get("id"), contract.symbol, side, abs(position), price)
 
 
-def save_trailing_state_locked() -> None:
-    temporary_path = TRAIL_STATE_PATH.with_suffix(".tmp")
-    temporary_path.write_text(json.dumps(TRAIL_STATE), encoding="utf-8")
-    temporary_path.replace(TRAIL_STATE_PATH)
+def save_stop_state_locked() -> None:
+    temporary_path = STOP_STATE_PATH.with_suffix(".tmp")
+    temporary_path.write_text(json.dumps(STOP_STATE), encoding="utf-8")
+    temporary_path.replace(STOP_STATE_PATH)
 
 
-def sync_rolling_candle_stop(
+def sync_fixed_two_candle_stop(
     contract: Contract,
     product_id: int,
     position: int,
     initial_level: float,
     entry_price: float | None,
-    mark_price: float | None,
 ) -> None:
-    """Set initial risk at the matched-pair extreme, then trail by that distance."""
+    """Place a fixed stop at the two-candle extreme and preserve it unchanged."""
     if not LIVE_TRADING:
         return
     stops = get_strategy_open_stops(product_id)
     if position == 0:
         for order in stops:
             cancel_order(product_id, order)
-        with TRAIL_STATE_LOCK:
-            if TRAIL_STATE.pop(contract.symbol, None) is not None:
-                save_trailing_state_locked()
+        with STOP_STATE_LOCK:
+            if STOP_STATE.pop(contract.symbol, None) is not None:
+                save_stop_state_locked()
         return
 
     if entry_price is None:
@@ -454,49 +466,32 @@ def sync_rolling_candle_stop(
 
     tick = float(get_product_tick_size(contract.symbol))
     sign = 1 if position > 0 else -1
-    with TRAIL_STATE_LOCK:
-        state = TRAIL_STATE.get(contract.symbol)
-        if state is None or int(state.get("sign", 0)) != sign:
-            distance = abs(entry_price - initial_level)
-            if distance < tick:
-                distance = tick
-            observed_price = mark_price if mark_price is not None else entry_price
-            best_price = max(entry_price, observed_price) if position > 0 else min(entry_price, observed_price)
-            candidate = best_price - distance if position > 0 else best_price + distance
-            stop_price = max(initial_level, candidate) if position > 0 else min(initial_level, candidate)
-            # Preserve any already tighter active stop when rebuilding state
-            # after a restart or first deploying the trailing rule.
-            if keep is not None and keep.get("stop_price") not in (None, ""):
-                existing_stop = float(keep["stop_price"])
-                stop_price = max(stop_price, existing_stop) if position > 0 else min(stop_price, existing_stop)
-            state = {"sign": sign, "distance": distance, "best_price": best_price, "stop_price": stop_price}
+    with STOP_STATE_LOCK:
+        state = STOP_STATE.get(contract.symbol)
+        state_matches_position = state is not None and int(state.get("sign", 0)) == sign
+        if keep is not None and keep.get("stop_price") not in (None, ""):
+            stop_price = float(keep["stop_price"])
+        elif state_matches_position and state.get("stop_price") is not None:
+            stop_price = float(state["stop_price"])
         else:
-            distance = float(state["distance"])
-            prior_best = float(state["best_price"])
-            observed_price = mark_price if mark_price is not None else prior_best
-            best_price = max(prior_best, observed_price) if position > 0 else min(prior_best, observed_price)
-            prior_stop = float(state["stop_price"])
-            if keep is not None and keep.get("stop_price") not in (None, ""):
-                existing_stop = float(keep["stop_price"])
-                prior_stop = max(prior_stop, existing_stop) if position > 0 else min(prior_stop, existing_stop)
-            candidate = best_price - distance if position > 0 else best_price + distance
-            stop_price = max(prior_stop, candidate) if position > 0 else min(prior_stop, candidate)
+            stop_price = initial_level
+            if position > 0 and stop_price >= entry_price:
+                stop_price = entry_price - tick
+            elif position < 0 and stop_price <= entry_price:
+                stop_price = entry_price + tick
 
-        desired_price = rolling_candle_stop_price(contract.symbol, position, stop_price)
+        desired_price = stop_price_to_tick(contract.symbol, position, stop_price)
         stored_stop_price = float(desired_price)
-        state_changed = (
-            state.get("best_price") != best_price
-            or state.get("stop_price") != stored_stop_price
-            or state.get("distance") != distance
-            or state.get("sign") != sign
-        )
-        state.update(sign=sign, distance=distance, best_price=best_price, stop_price=stored_stop_price)
-        TRAIL_STATE[contract.symbol] = state
+        distance = (float(state["distance"]) if state_matches_position and state.get("distance") is not None
+                    else abs(entry_price - stored_stop_price))
+        state_changed = state is None or not state_matches_position or state.get("stop_price") != stored_stop_price or state.get("distance") != distance
+        state = {"sign": sign, "distance": distance, "stop_price": stored_stop_price, "mode": "fixed_two_candle"}
+        STOP_STATE[contract.symbol] = state
         if state_changed:
-            save_trailing_state_locked()
+            save_stop_state_locked()
 
     if keep is None:
-        place_rolling_candle_stop(contract, product_id, position, desired_price)
+        place_two_candle_stop(contract, product_id, position, desired_price)
         return
 
     current_price = str(keep.get("stop_price", ""))
@@ -512,7 +507,7 @@ def sync_rolling_candle_stop(
             "size": abs(position),
             "stop_price": desired_price,
         })
-        log.info("Updated matched-candle trailing stop for %s to %s (%d lots)",
+        log.info("Updated fixed two-candle stop for %s to %s (%d lots)",
                  contract.symbol, desired_price, abs(position))
 
 
@@ -650,7 +645,7 @@ def reconcile_position(
     last_35_high: float, last_35_low: float,
     rsi_long_trigger: bool, rsi_short_trigger: bool,
 ) -> None:
-    """Manage risk continuously and enter/reverse only on a candle breakout."""
+    """Manage risk continuously and enter/reverse only on a confirmed MACD signal."""
     desired_sign = 1 if direction == 1 else -1 if direction == -1 else 0
     if LIVE_TRADING:
         current, entry_price = get_position_details(product_id)
@@ -659,7 +654,7 @@ def reconcile_position(
                 mark_price = get_mark_price(contract.symbol)
             except Exception as exc:
                 mark_price = None
-                log.warning("Could not read mark price to update %s trailing stop; keeping the last stop: %s",
+                log.warning("Could not read mark price for %s; keeping the fixed stop: %s",
                             contract.symbol, exc)
         else:
             mark_price = None
@@ -668,19 +663,19 @@ def reconcile_position(
         entry_price = None
         mark_price = None
     stop_level = long_stop_level if current >= 0 else short_stop_level
-    sync_rolling_candle_stop(contract, product_id, current, stop_level, entry_price, mark_price)
+    sync_fixed_two_candle_stop(contract, product_id, current, stop_level, entry_price)
     previous = LAST_KNOWN_POSITIONS.setdefault(contract.symbol, current)
     if current != previous:
         instrument = contract.symbol.removesuffix("USD")
         if previous == 0 and current != 0:
             position_side = "long" if current > 0 else "short"
-            log_trade_event(f"{instrument} {position_side} opened at {abs(current)} lots after candle breakout")
+            log_trade_event(f"{instrument} {position_side} opened at {abs(current)} lots after MACD and Bollinger confirmation")
         elif current == 0 and previous != 0:
             position_side = "long" if previous > 0 else "short"
             log_trade_event(f"{instrument} {position_side} closed")
         elif previous * current < 0:
             position_side = "long" if current > 0 else "short"
-            log_trade_event(f"{instrument} reversed to {position_side} after candle breakout")
+            log_trade_event(f"{instrument} reversed to {position_side} after MACD and Bollinger confirmation")
         else:
             position_side = "long" if current > 0 else "short"
             log_trade_event(f"{instrument} {position_side} size changed to {abs(current)} lots")
@@ -690,7 +685,7 @@ def reconcile_position(
     has_pending_entry = any(not bool(order.get("reduce_only")) for order in existing_orders)
     if previous_sign != 0 and current == 0 and not has_pending_entry:
         set_exit_cooldown(contract.symbol, previous_sign)
-        log.info("%s exited; waiting for a new candle breakout or the 5-minute timeout",
+        log.info("%s exited; waiting for a new confirmed MACD crossover or the 5-minute timeout",
                  contract.symbol)
 
     with EXIT_COOLDOWN_LOCK:
@@ -734,18 +729,18 @@ def reconcile_position(
 
         instrument = contract.symbol.removesuffix("USD")
         if close_order is None:
-            log.info("%s candle breakout reversed direction; place reduce-only close limit %s lots=%d",
+            log.info("%s confirmed MACD signal reversed direction; place reduce-only close limit %s lots=%d",
                      contract.symbol, close_side, abs(current))
             place_post_only_limit_order(contract.symbol, abs(current), close_side, reduce_only=True,
                                         client_order_prefix="stbot-c")
-            log_trade_event(f"{instrument} close order pending after opposite candle breakout")
+            log_trade_event(f"{instrument} close order pending after opposite MACD and Bollinger signal")
         if open_order is None:
-            log.info("%s candle breakout; place new-side open limit %s lots=%d alongside close",
+            log.info("%s confirmed MACD signal; place new-side open limit %s lots=%d alongside close",
                      contract.symbol, open_side, contract.size)
             place_post_only_limit_order(contract.symbol, contract.size, open_side, reduce_only=False,
                                         client_order_prefix="stbot-c")
             position_side = "long" if desired_sign == 1 else "short"
-            log_trade_event(f"{instrument} {position_side} order pending alongside close after candle breakout")
+            log_trade_event(f"{instrument} {position_side} order pending alongside close after MACD and Bollinger confirmation")
         if not LIVE_TRADING:
             PAPER_POSITIONS[contract.symbol] = desired_sign * contract.size
         return
@@ -758,9 +753,9 @@ def reconcile_position(
     rr_target_price: float | None = None
     rr_target_hit = False
     if current_sign and entry_price is not None and mark_price is not None:
-        with TRAIL_STATE_LOCK:
-            trailing_state = TRAIL_STATE.get(contract.symbol)
-            risk_distance = float(trailing_state["distance"]) if trailing_state else 0.0
+        with STOP_STATE_LOCK:
+            stop_state = STOP_STATE.get(contract.symbol)
+            risk_distance = float(stop_state["distance"]) if stop_state else 0.0
         if risk_distance > 0:
             rr_target_price = entry_price + RISK_REWARD_TARGET * risk_distance * current_sign
             rr_target_hit = mark_price >= rr_target_price if current_sign > 0 else mark_price <= rr_target_price
@@ -829,14 +824,14 @@ def reconcile_position(
         manage_pending_maker_order(contract, product_id, direction, pending_order)
         return
 
-    log.info("%s candle breakout; place maker %s order %s lots=%d",
+    log.info("%s confirmed MACD and Bollinger signal; place maker %s order %s lots=%d",
              contract.symbol, action, side, lots)
     place_post_only_limit_order(contract.symbol, lots, side, reduce_only=reduce_only,
                                 client_order_prefix="stbot-e")
     instrument = contract.symbol.removesuffix("USD")
     if action == "open":
         position_side = "long" if direction == 1 else "short"
-        log_trade_event(f"{instrument} {position_side} order pending at {lots} lots after candle breakout")
+        log_trade_event(f"{instrument} {position_side} order pending at {lots} lots after MACD and Bollinger confirmation")
     else:
         position_side = "long" if current > 0 else "short"
         log_trade_event(f"{instrument} {position_side} close order pending")
@@ -907,11 +902,11 @@ def main() -> None:
             if time.monotonic() < retry_after.get(contract.symbol, 0):
                 return
             try:
-                candles = add_rsi(get_mark_candles(contract.symbol))
+                candles = add_macd_bollinger(add_rsi(get_mark_candles(contract.symbol)))
                 latest = candles.iloc[-1]
                 previous_rsi = float(candles.iloc[-2]["rsi"])
                 current_rsi = float(latest["rsi"])
-                recent_candles = candles.tail(STOP_LOOKBACK_CANDLES)
+                recent_candles = candles.tail(CANDLE_STOP_LOOKBACK)
                 long_stop_level = float(recent_candles["low"].min())
                 short_stop_level = float(recent_candles["high"].max())
                 target_candles = candles.tail(CANDLE_TARGET_LOOKBACK)
@@ -921,51 +916,61 @@ def main() -> None:
                 timeframe_seconds = SUPPORTED_TIMEFRAMES[TIMEFRAME]
                 new_closed_candle = last_processed.get(contract.symbol) != candle_time
                 if new_closed_candle:
-                    candidate = find_candle_breakout_setup(candles)
-                    if candidate is not None:
-                        next_candle_start = candle_time + timeframe_seconds
-                        candidate.update({
-                            "starts_at": next_candle_start,
-                            "expires_at": next_candle_start + BREAKOUT_WINDOW_CANDLES * timeframe_seconds,
+                    cross_direction = macd_cross_direction(candles)
+                    setup = active_setups.get(contract.symbol)
+                    if cross_direction is not None:
+                        for order in get_strategy_open_orders(product_ids[contract.symbol]):
+                            if not bool(order.get("reduce_only")):
+                                cancel_order(product_ids[contract.symbol], order)
+                        setup = {
+                            "direction": cross_direction,
                             "triggered": None,
-                        })
-                        active_setups[contract.symbol] = candidate
-                        log.info(
-                            "%s candle setup: lows gap <= %.8g qualifies long=%s; highs gap <= %.8g qualifies short=%s; smaller-candle range=%.8g",
-                            contract.symbol, candidate["match_tolerance"],
-                            candidate["long_trigger"], candidate["match_tolerance"],
-                            candidate["short_trigger"], candidate["smaller_range"],
-                        )
+                            "expires_at": candle_time + 2 * timeframe_seconds,
+                        }
+                        first_confirmation_index = max(1, len(candles) - 3)
+                        confirmations = [
+                            bollinger_mid_cross_direction(candles, index)
+                            for index in range(first_confirmation_index, len(candles))
+                        ]
+                        if cross_direction in confirmations:
+                            setup["triggered"] = cross_direction
+                            setup["long_stop"] = long_stop_level
+                            setup["short_stop"] = short_stop_level
+                            side_name = "bullish" if cross_direction > 0 else "bearish"
+                            log_trade_event(
+                                f"{contract.symbol.removesuffix('USD')} MACD {side_name} crossover with Bollinger middle-line confirmation"
+                            )
+                            log.info("%s MACD %s cross confirmed by a Bollinger middle-line cross in the five-candle window",
+                                     contract.symbol, side_name)
+                        else:
+                            log.info("%s MACD cross detected; waiting up to two more closed candles for a matching Bollinger middle-line cross",
+                                     contract.symbol)
+                        active_setups[contract.symbol] = setup
+                    elif setup is not None and setup["triggered"] is None:
+                        if candle_time > int(setup["expires_at"]):
+                            active_setups.pop(contract.symbol, None)
+                            setup = None
+                            log.info("%s MACD cross expired without Bollinger confirmation", contract.symbol)
+                        elif bollinger_mid_cross_direction(candles) == int(setup["direction"]):
+                            setup["triggered"] = int(setup["direction"])
+                            setup["long_stop"] = long_stop_level
+                            setup["short_stop"] = short_stop_level
+                            side_name = "bullish" if setup["direction"] > 0 else "bearish"
+                            log_trade_event(
+                                f"{contract.symbol.removesuffix('USD')} MACD {side_name} crossover confirmed by Bollinger middle-line cross"
+                            )
+                            log.info("%s MACD signal confirmed by Bollinger middle-line cross on candle close",
+                                     contract.symbol)
                     last_processed[contract.symbol] = candle_time
 
                 setup = active_setups.get(contract.symbol)
-                if setup is not None and setup["triggered"] == 1 and setup["long_stop"] is not None:
+                if setup is not None and setup.get("triggered") == 1:
                     long_stop_level = float(setup["long_stop"])
-                elif setup is not None and setup["triggered"] == -1 and setup["short_stop"] is not None:
+                elif setup is not None and setup.get("triggered") == -1:
                     short_stop_level = float(setup["short_stop"])
-                now = time.time()
-                if setup is not None and setup["triggered"] is None and now >= setup["expires_at"]:
-                    active_setups.pop(contract.symbol, None)
-                    setup = None
-                try:
-                    mark_price = get_mark_price(contract.symbol)
-                except Exception as exc:
-                    mark_price = None
-                    log.warning("Could not read %s mark price for candle breakout check: %s", contract.symbol, exc)
                 signal_direction: int | None = setup["triggered"] if setup is not None else None
-                if setup is not None and signal_direction is None and now >= setup["starts_at"] and mark_price is not None:
-                    if setup["long_trigger"] is not None and mark_price >= setup["long_trigger"]:
-                        signal_direction = 1
-                    elif setup["short_trigger"] is not None and mark_price <= setup["short_trigger"]:
-                        signal_direction = -1
-                    if signal_direction is not None:
-                        setup["triggered"] = signal_direction
-                        side_name = "long" if signal_direction == 1 else "short"
-                        log_trade_event(
-                            f"{contract.symbol.removesuffix('USD')} {side_name} breakout: live mark price {mark_price:.8g} crossed the smaller candle level"
-                        )
                 # Reconcile each poll so maker orders are checked on a short
-                # cadence. Entry signals are generated only by a live breakout.
+                # cadence. Entries need a completed MACD cross plus BB confirmation.
                 reconcile_position(contract, product_ids[contract.symbol],
                                    signal_direction, current_rsi,
                                    long_stop_level, short_stop_level,
@@ -982,8 +987,9 @@ def main() -> None:
                 if had_error:
                     report_status("OK", f"Recovered; monitoring {contract.symbol}")
                 if new_closed_candle:
-                    log.info("%s completed candle close=%s rsi14=%.2f stop20_low=%s stop20_high=%s",
-                             contract.symbol, latest["close"], current_rsi,
+                    log.info("%s completed candle close=%s rsi14=%.2f macd=%s signal=%s bb_mid=%s stop2_low=%s stop2_high=%s",
+                             contract.symbol, latest["close"], current_rsi, latest["macd"],
+                             latest["macd_signal"], latest["bb_mid"],
                              long_stop_level, short_stop_level)
             except Exception as exc:
                 log.exception("Problem processing %s", contract.symbol)
