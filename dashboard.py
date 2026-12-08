@@ -1,4 +1,4 @@
-"""Local web dashboard for starting/stopping the Delta MACD bot."""
+"""Local web dashboard for the Delta EMA-trend breakout bot."""
 
 from __future__ import annotations
 
@@ -29,13 +29,11 @@ from macd_delta_bot import (  # noqa: E402
     API_SECRET,
     API_BASE,
     LIVE_TRADING,
-    SUPPORTED_TIMEFRAMES,
     cancel_order,
     get_position,
     get_position_details,
     get_product_id,
     get_mark_price,
-    get_mark_candles,
     get_strategy_open_orders,
     order_age_seconds,
     place_post_only_limit_order,
@@ -64,9 +62,7 @@ restart_at = 0.0
 last_bot_launch_at = 0.0
 active_timeframe: str | None = None
 active_segment: str | None = None
-selected_timeframe = os.getenv("TIMEFRAME", "5m").strip().lower()
-if selected_timeframe not in SUPPORTED_TIMEFRAMES:
-    selected_timeframe = "5m"
+selected_timeframe = "15m"
 selected_segment = os.getenv("TRADE_SYMBOLS", "BTCUSD,ETHUSD,SOLUSD,XRPUSD,BNBUSD,XAUTUSD,SNDKBUSD,SOXLBUSD,MVLLBUSD").strip().upper()
 selected_sizes = {
     "ETH_SIZE": int(os.getenv("ETH_SIZE", "1")),
@@ -85,9 +81,6 @@ product_id_cache: dict[str, int] = {}
 product_id_cache_lock = threading.Lock()
 status_snapshot_lock = threading.Lock()
 status_snapshot: dict[str, Any] | None = None
-target_candle_cache_lock = threading.Lock()
-target_candle_cache: dict[tuple[str, str], tuple[float, float, float]] = {}
-TARGET_CANDLE_CACHE_SECONDS = 15
 trade_activity_lock = threading.Lock()
 trade_activity_cache: dict[str, Any] = {"checked_at": 0.0, "rows": [], "error": None}
 TRADE_ACTIVITY_CACHE_SECONDS = 10
@@ -158,7 +151,7 @@ PAGE = r'''<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Delta MACD Strategy (748)</title>
+  <title>Delta Breakout Strategy (748)</title>
   <style>
     :root { color-scheme: light; --bg:#f7c8df; --panel:#fff4f9; --line:#e7a9c7; --muted:#79556a; --text:#321d2b; --green:#08784f; --red:#c62848; --blue:#315fba; }
     * { box-sizing:border-box; } body { margin:0; font:15px/1.5 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--text); }
@@ -196,7 +189,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta MACD Strategy (748)</h1><p class="sub">BTC, ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · MACD 12/26/9 crossover · Bollinger 20 midline confirmation</p></div>
+    <div><h1>Delta Breakout Strategy (748)</h1><p class="sub">BTC, ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · 1h EMA 50/200 trend · 15m 20-candle breakout</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checking…</div></div>
   </div>
   <div class="grid">
@@ -204,8 +197,8 @@ PAGE = r'''<!doctype html>
       <div class="label">Strategy status</div><div id="status" class="state off">Loading…</div>
       <p id="live" class="note"></p>
       <div style="margin-top:18px">
-        <label for="timeframe" class="label">Timeframe</label><br>
-        <select id="timeframe"><option>5m</option><option>10m</option><option>15m</option><option>30m</option><option>1h</option></select>
+        <label for="timeframe" class="label">Entry / trend timeframes</label><br>
+        <select id="timeframe"><option value="15m">15m entry / 1h EMA filter</option></select>
         <div class="label" style="margin-top:10px">Trading segments</div>
         <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:6px">
           <label><input id="selectAllSegments" type="checkbox" style="width:16px"> Select all</label>
@@ -236,8 +229,8 @@ PAGE = r'''<!doctype html>
       <div id="positions"><p class="note">Loading positions…</p></div>
     </section>
     <section class="card wide">
-      <div class="label">MACD entry rule</div>
-      <p class="note">A MACD 12/26/9 crossover needs a matching Bollinger 20 middle-line close cross in any of five candles: the two before, the crossover candle, or the next two. The fixed stop is 0.15% beyond the last two closed candles’ low for a long or high for a short.</p>
+      <div class="label">Trend breakout rules</div>
+      <p class="note">Use completed 1h candles for trend: EMA 50 above EMA 200 allows longs; EMA 50 below EMA 200 allows shorts. Enter only when a completed 15m candle closes above the previous 20 candles’ high or below their low in the trend direction. The fixed stop is the low/high of the latest two completed 15m candles; target is 2R.</p>
     </section>
     <section class="card connection-card">
       <div class="connection-grid">
@@ -305,11 +298,10 @@ async function refresh() {
       const currentPriceText = p.mark_price == null ? 'Unavailable' : `${formatPrice(p.mark_price)} USD`;
       const entryPriceText = p.entry_price == null ? 'Unavailable' : `${formatPrice(p.entry_price)} USD`;
       const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
-      const candleTargetText = p.candle_target == null ? 'Not active' : `${formatPrice(p.candle_target)} USD`;
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
       const closeColor = p.size > 0 ? 'close-long' : 'close-short';
       const closeLabel = manualClose ? 'Cancel maker close' : 'Close trade';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade ${closeColor}" onclick="closeTrade('${p.symbol}', ${Boolean(manualClose)})">${closeLabel}</button></div><div class="open-trade-details">Entry price: ${entryPriceText}<br>Running price (mark): ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Fixed SL: ${stopText}<br>1:3 target: ${riskTargetText}<br>35-candle target: ${candleTargetText}</div>${pendingText}${manualCloseText}</div>`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade ${closeColor}" onclick="closeTrade('${p.symbol}', ${Boolean(manualClose)})">${closeLabel}</button></div><div class="open-trade-details">Entry price: ${entryPriceText}<br>Running price (mark): ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Fixed SL: ${stopText}<br>2R target: ${riskTargetText}</div>${pendingText}${manualCloseText}</div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -425,7 +417,7 @@ async function startBot() {
   if (!Number.isInteger(lots) || lots < 1 || lots > 10000) { alert('Lots must be a whole number from 1 to 10000.'); return; }
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
-  if (!confirm(`Start LIVE trading on ${symbols.map(s => s.replace('USD','')).join(' + ')} using ${timeframe}? Size: ${sizeText}. Entry: MACD 12/26/9 crossover plus same-direction Bollinger 20 middle-line cross in the two candles before, the crossover candle, or the next two candles. Exits: RSI, 1:3 target, or last-35-candle high/low. Stop: fixed two-candle high/low with a 0.15% buffer. Maker limits stay pending if unfilled.`)) return;
+  if (!confirm(`Start LIVE trading on ${symbols.map(s => s.replace('USD','')).join(' + ')} using ${timeframe}? Size: ${sizeText}. Entry: completed 15m close beyond the previous 20-candle high/low, in the direction of the completed 1h EMA 50/200 trend. Exit: fixed stop at the latest two 15m candle swing or a 2R target. Maker limits stay pending if unfilled.`)) return;
   $('status').textContent = 'RUNNING · STARTING';
   $('status').className = 'state on';
   $('live').textContent = 'Starting the strategy and connecting to Delta…';
@@ -548,8 +540,7 @@ def adopt_existing_bot() -> None:
     bot_pid = existing_pid
     strategy_requested_running = True
     strategy_environment = os.environ.copy()
-    active_timeframe = strategy_environment.get("TIMEFRAME", "5m").strip().lower()
-    selected_timeframe = active_timeframe if active_timeframe in SUPPORTED_TIMEFRAMES else "5m"
+    active_timeframe = selected_timeframe = "15m"
     active_segment = selected_segment = strategy_environment.get(
         "TRADE_SYMBOLS", selected_segment
     ).strip().upper()
@@ -671,17 +662,13 @@ def infer_trade_reason(symbol: str, event_epoch: float,
         if "maker order timed out" in lower_message or "order placed after the 12-second maker timeout" in lower_message:
             reason = None
         elif "position closing: rsi" in lower_message:
-            reason = "RSI exit threshold"
-        elif "1:3 risk/reward target" in lower_message:
-            reason = "1:3 risk/reward target"
-        elif "last-35-candle" in lower_message:
-            reason = "35-candle high/low target"
-        elif "macd" in lower_message and "bollinger" in lower_message:
-            reason = "MACD crossover with Bollinger confirmation"
+            reason = "2R target"
+        elif "15m close crossed the previous 20-candle range" in lower_message:
+            reason = "20-candle breakout with 1h EMA trend"
         elif "breakout" in lower_message:
-            reason = "Legacy candle breakout"
+            reason = "20-candle breakout"
         elif "reversed to" in lower_message:
-            reason = "Position reversed after MACD crossover"
+            reason = "Position reversed after trend-aligned breakout"
         else:
             continue
         event_time = datetime.strptime(clock, "%H:%M:%S").time()
@@ -935,33 +922,6 @@ def get_open_orders(product_id: int) -> list[dict[str, Any]]:
     return data.get("result", [])
 
 
-def get_35_candle_target(symbol: str, timeframe: str, position_size: int,
-                         entry_price: float | None) -> float | None:
-    """Return the active favorable 35-candle extreme used by the bot."""
-    if not position_size or entry_price is None:
-        return None
-    key = (symbol, timeframe)
-    now = time.monotonic()
-    with target_candle_cache_lock:
-        cached = target_candle_cache.get(key)
-    if cached is None or now - cached[0] >= TARGET_CANDLE_CACHE_SECONDS:
-        try:
-            candles = get_mark_candles(symbol, timeframe).tail(35)
-            high = float(candles["high"].max())
-            low = float(candles["low"].min())
-        except Exception:
-            return None
-        cached = (now, high, low)
-        with target_candle_cache_lock:
-            target_candle_cache[key] = cached
-    target = cached[1] if position_size > 0 else cached[2]
-    if position_size > 0 and target > entry_price:
-        return target
-    if position_size < 0 and target < entry_price:
-        return target
-    return None
-
-
 @app.get("/")
 def index():
     return PAGE
@@ -1000,8 +960,6 @@ def build_status_snapshot() -> dict[str, Any]:
                 margined = get_margined_positions(list(product_ids.values()))
             except Exception:
                 margined = {}
-            target_timeframe = active_timeframe or selected_timeframe
-
             def read_symbol(symbol: str) -> dict[str, Any]:
                 product_id = product_ids[symbol]
                 position_size, entry_price = get_position_details(product_id)
@@ -1049,16 +1007,14 @@ def build_status_snapshot() -> dict[str, Any]:
                         stop_value = float(stop_loss)
                         risk_distance = abs(entry_price - stop_value)
                         if risk_distance > 0:
-                            risk_reward_target = entry_price + (3 * risk_distance * (1 if position_size > 0 else -1))
+                            risk_reward_target = entry_price + (2 * risk_distance * (1 if position_size > 0 else -1))
                     except (TypeError, ValueError):
                         pass
-                candle_target = get_35_candle_target(symbol, target_timeframe, position_size, entry_price)
                 margin_position = margined.get(symbol, {})
                 return {"symbol": symbol, "size": position_size,
                         "entry_price": entry_price,
                         "mark_price": mark_price,
                         "risk_reward_target": risk_reward_target,
-                        "candle_target": candle_target,
                         "pending_order": pending_order,
                         "manual_close_order": manual_close_order,
                         "unrealized_pnl": margin_position.get("unrealized_pnl"),
@@ -1110,7 +1066,7 @@ def build_status_snapshot() -> dict[str, Any]:
         "trade_activity": trade_activity,
         "trade_activity_error": trade_activity_error,
         "last_error": last_error,
-        "supported_timeframes": list(SUPPORTED_TIMEFRAMES),
+        "supported_timeframes": ["15m"],
     }
 
 
@@ -1148,7 +1104,7 @@ def status():
             "trade_activity": [],
             "trade_activity_error": "Loading recent fills from Delta…" if API_KEY and API_SECRET else "Add Delta API credentials to .env to show positions.",
             "last_error": last_error,
-            "supported_timeframes": list(SUPPORTED_TIMEFRAMES),
+            "supported_timeframes": ["15m"],
         }
     with state_lock:
         process_alive = process_is_running()
@@ -1181,8 +1137,8 @@ def set_timeframe():
     global selected_timeframe
     body = request.get_json(silent=True) or {}
     timeframe = str(body.get("timeframe", "")).lower()
-    if timeframe not in SUPPORTED_TIMEFRAMES:
-        return jsonify(error=f"Choose one of: {', '.join(SUPPORTED_TIMEFRAMES)}."), 400
+    if timeframe != "15m":
+        return jsonify(error="This strategy uses 15-minute entry candles and a 1-hour trend filter."), 400
     with state_lock:
         if strategy_requested_running or process_is_running():
             return jsonify(error="Stop the strategy before changing timeframe."), 409
@@ -1201,8 +1157,8 @@ def set_settings():
         eth_size = sol_size = xrp_size = bnb_size = sndkb_size = soxlb_size = mvll_size = lots
     except (TypeError, ValueError):
         return jsonify(error="Lot sizes must be whole numbers."), 400
-    if timeframe not in SUPPORTED_TIMEFRAMES:
-        return jsonify(error=f"Choose one of: {', '.join(SUPPORTED_TIMEFRAMES)}."), 400
+    if timeframe != "15m":
+        return jsonify(error="This strategy uses 15-minute entry candles and a 1-hour trend filter."), 400
     if segment not in SUPPORTED_SEGMENTS:
         return jsonify(error="Choose one or more supported ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXLB, or MVLL segments."), 400
     if not (1 <= lots <= 10000):
@@ -1224,10 +1180,8 @@ def start():
     if not LIVE_TRADING:
         return jsonify(error="Live trading is disabled. Set ENABLE_LIVE_TRADING=true in .env, then restart the dashboard."), 409
     body = request.get_json(silent=True) or {}
-    timeframe = str(body.get("timeframe", "5m")).lower()
+    timeframe = "15m"
     segment = str(body.get("segment", selected_segment)).upper()
-    if timeframe not in SUPPORTED_TIMEFRAMES:
-        return jsonify(error=f"Choose one of: {', '.join(SUPPORTED_TIMEFRAMES)}."), 400
     if segment not in SUPPORTED_SEGMENTS:
         return jsonify(error="Choose one or more supported ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXLB, or MVLL segments."), 400
     try:

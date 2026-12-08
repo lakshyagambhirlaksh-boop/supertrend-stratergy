@@ -1,4 +1,4 @@
-"""Streamlit Cloud dashboard for the Delta MACD strategy."""
+"""Streamlit Cloud dashboard for the Delta EMA-trend breakout strategy."""
 
 from __future__ import annotations
 
@@ -22,8 +22,7 @@ ROOT = Path(__file__).resolve().parent
 BOT_PATH = ROOT / "macd_delta_bot.py"
 PID_PATH = Path("/tmp/delta_macd_bot.pid")
 LOG_PATH = Path("/tmp/delta_macd_bot.log")
-TIMEFRAMES = ("5m", "10m", "15m", "30m", "1h")
-TRADE_SYMBOLS = ("BTCUSD", "ETHUSD", "SOLUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
+TRADE_SYMBOLS = ("BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
 POSITIONS_SYMBOLS = TRADE_SYMBOLS
 SECRETS_CONFIG_ERROR: str | None = None
 _manual_close_reprice_lock = threading.Lock()
@@ -257,7 +256,7 @@ def _public_egress_ips() -> tuple[str, str]:
 
 
 def run() -> None:
-    st.set_page_config(page_title="Delta MACD Strategy (748)", layout="wide")
+    st.set_page_config(page_title="Delta Breakout Strategy (748)", layout="wide")
     st.markdown("""
     <style>
     .stApp { background: #f4c3dc; color: #62384f; }
@@ -282,8 +281,8 @@ def run() -> None:
 
     title_col, api_col = st.columns([4, 1])
     with title_col:
-        st.title("Delta MACD Strategy (748)")
-        st.caption("BTCUSD / ETHUSD / SOLUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | MACD 12/26/9 crossover plus same-direction Bollinger 20 middle-line cross in the surrounding five-candle window | Fixed two-candle stop with 0.15% buffer")
+        st.title("Delta Breakout Strategy (748)")
+        st.caption("BTCUSD / ETHUSD / SOLUSD / XRPUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | 1h EMA 50/200 trend filter | 15m close breakout beyond the previous 20 candles")
     with api_col:
         if api_authenticated:
             label, color = "CONNECTED", "#008b69"
@@ -315,7 +314,8 @@ def run() -> None:
             state_color = "#008b69" if running else "#986078"
             st.markdown(f"<h3 style='margin-top:0;color:{state_color}'>{'RUNNING' if running else 'STOPPED'}</h3>", unsafe_allow_html=True)
             st.caption("Live order placement is enabled when you start the strategy.")
-            timeframe = st.selectbox("Timeframe", TIMEFRAMES, index=0, key="timeframe_select")
+            st.caption("Entry timeframe: 15m · Trend filter: 1h EMA 50/200")
+            timeframe = "15m"
             if "selected_trade_symbols" not in st.session_state:
                 configured = [s.strip().upper() for s in os.getenv("TRADE_SYMBOLS", ",".join(TRADE_SYMBOLS)).split(",")]
                 st.session_state.selected_trade_symbols = [s for s in TRADE_SYMBOLS if s in configured]
@@ -358,7 +358,7 @@ def run() -> None:
             if button_cols[1].button("Stop strategy", disabled=not running, use_container_width=True):
                 _stop()
                 st.rerun()
-            st.caption("Exits: RSI threshold, 1:3 target, or last-35-candle high/low. Maker limits are repriced every 2 seconds up to five times and remain pending if unfilled. Stop leaves open positions as-is.")
+            st.caption("Entry: a completed 15m candle closes beyond the previous 20-candle high/low, in the direction of the completed 1h EMA 50/200 trend. Exit: fixed stop at the latest two completed 15m candles or a 2R target. Entries and target closes use post-only maker limits, repriced every 2 seconds up to five times; unfilled orders remain pending. Stop leaves open positions as-is.")
 
     with right:
         with st.container(border=True):
