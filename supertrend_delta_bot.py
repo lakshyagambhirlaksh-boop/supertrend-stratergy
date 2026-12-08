@@ -913,53 +913,30 @@ def main() -> None:
                 last_35_high = float(target_candles["high"].max())
                 last_35_low = float(target_candles["low"].min())
                 candle_time = int(latest["time"])
-                timeframe_seconds = SUPPORTED_TIMEFRAMES[TIMEFRAME]
                 new_closed_candle = last_processed.get(contract.symbol) != candle_time
                 if new_closed_candle:
                     cross_direction = macd_cross_direction(candles)
-                    setup = active_setups.get(contract.symbol)
                     if cross_direction is not None:
                         for order in get_strategy_open_orders(product_ids[contract.symbol]):
                             if not bool(order.get("reduce_only")):
                                 cancel_order(product_ids[contract.symbol], order)
-                        setup = {
-                            "direction": cross_direction,
-                            "triggered": None,
-                            "expires_at": candle_time + 2 * timeframe_seconds,
-                        }
-                        first_confirmation_index = max(1, len(candles) - 3)
-                        confirmations = [
-                            bollinger_mid_cross_direction(candles, index)
-                            for index in range(first_confirmation_index, len(candles))
-                        ]
-                        if cross_direction in confirmations:
-                            setup["triggered"] = cross_direction
-                            setup["long_stop"] = long_stop_level
-                            setup["short_stop"] = short_stop_level
+                        active_setups.pop(contract.symbol, None)
+                        if bollinger_mid_cross_direction(candles, -2) == cross_direction:
+                            setup = {
+                                "direction": cross_direction,
+                                "triggered": cross_direction,
+                                "long_stop": long_stop_level,
+                                "short_stop": short_stop_level,
+                            }
+                            active_setups[contract.symbol] = setup
                             side_name = "bullish" if cross_direction > 0 else "bearish"
                             log_trade_event(
-                                f"{contract.symbol.removesuffix('USD')} MACD {side_name} crossover with Bollinger middle-line confirmation"
+                                f"{contract.symbol.removesuffix('USD')} MACD {side_name} crossover confirmed by preceding-candle Bollinger middle-line cross"
                             )
-                            log.info("%s MACD %s cross confirmed by a Bollinger middle-line cross in the five-candle window",
+                            log.info("%s MACD %s crossover confirmed by the immediately preceding candle crossing the Bollinger middle line",
                                      contract.symbol, side_name)
                         else:
-                            log.info("%s MACD cross detected; waiting up to two more closed candles for a matching Bollinger middle-line cross",
-                                     contract.symbol)
-                        active_setups[contract.symbol] = setup
-                    elif setup is not None and setup["triggered"] is None:
-                        if candle_time > int(setup["expires_at"]):
-                            active_setups.pop(contract.symbol, None)
-                            setup = None
-                            log.info("%s MACD cross expired without Bollinger confirmation", contract.symbol)
-                        elif bollinger_mid_cross_direction(candles) == int(setup["direction"]):
-                            setup["triggered"] = int(setup["direction"])
-                            setup["long_stop"] = long_stop_level
-                            setup["short_stop"] = short_stop_level
-                            side_name = "bullish" if setup["direction"] > 0 else "bearish"
-                            log_trade_event(
-                                f"{contract.symbol.removesuffix('USD')} MACD {side_name} crossover confirmed by Bollinger middle-line cross"
-                            )
-                            log.info("%s MACD signal confirmed by Bollinger middle-line cross on candle close",
+                            log.info("%s MACD crossover ignored; the immediately preceding candle did not cross the Bollinger middle line in the same direction",
                                      contract.symbol)
                     last_processed[contract.symbol] = candle_time
 

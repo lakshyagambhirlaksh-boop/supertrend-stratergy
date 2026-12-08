@@ -232,7 +232,7 @@ PAGE = r'''<!doctype html>
     </section>
     <section class="card wide">
       <div class="label">MACD entry rule</div>
-      <p class="note">A completed MACD 12/26/9 bullish or bearish crossover needs a matching Bollinger 20 middle-line close cross in the two candles before, the crossover candle, or the next two candles. The stop stays fixed at the last two closed candles’ low for a long or high for a short.</p>
+      <p class="note">A completed MACD 12/26/9 crossover is valid only if the immediately preceding completed candle crossed and closed across the Bollinger 20 middle line in the same direction. The stop stays fixed at the last two closed candles’ low for a long or high for a short.</p>
     </section>
     <section class="card connection-card">
       <div class="connection-grid">
@@ -416,7 +416,7 @@ async function startBot() {
   if (!Number.isInteger(lots) || lots < 1 || lots > 10000) { alert('Lots must be a whole number from 1 to 10000.'); return; }
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
-  if (!confirm(`Start LIVE trading on ${symbols.map(s => s.replace('USD','')).join(' + ')} using ${timeframe}? Size: ${sizeText}. Entry: MACD 12/26/9 plus Bollinger 20 middle-line confirmation. Exits: RSI, 1:3 target, or last-35-candle high/low. Stop: fixed two-candle high/low. Maker limits stay pending if unfilled.`)) return;
+  if (!confirm(`Start LIVE trading on ${symbols.map(s => s.replace('USD','')).join(' + ')} using ${timeframe}? Size: ${sizeText}. Entry: MACD 12/26/9 crossover plus same-direction Bollinger 20 middle-line cross on the previous candle. Exits: RSI, 1:3 target, or last-35-candle high/low. Stop: fixed two-candle high/low. Maker limits stay pending if unfilled.`)) return;
   $('status').textContent = 'RUNNING · STARTING';
   $('status').className = 'state on';
   $('live').textContent = 'Starting the strategy and connecting to Delta…';
@@ -668,7 +668,7 @@ def infer_trade_reason(symbol: str, event_epoch: float,
         elif "last-35-candle" in lower_message:
             reason = "35-candle high/low target"
         elif "macd" in lower_message and "bollinger" in lower_message:
-            reason = "MACD crossover with Bollinger confirmation"
+            reason = "MACD crossover with prior-candle Bollinger confirmation"
         elif "breakout" in lower_message:
             reason = "Legacy candle breakout"
         elif "reversed to" in lower_message:

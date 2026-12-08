@@ -283,7 +283,7 @@ def run() -> None:
     title_col, api_col = st.columns([4, 1])
     with title_col:
         st.title("Delta MACD Strategy")
-        st.caption("BTCUSD / ETHUSD / SOLUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | MACD 12/26/9 crossover | Bollinger 20 middle-line confirmation within five candles | Fixed two-candle stop")
+        st.caption("BTCUSD / ETHUSD / SOLUSD / BNBUSD / XAUTUSD / SNDKBUSD / SOXLBUSD / MVLLBUSD perpetuals | MACD 12/26/9 crossover plus same-direction Bollinger 20 middle-line cross on the previous candle | Fixed two-candle stop")
     with api_col:
         if api_authenticated:
             label, color = "CONNECTED", "#008b69"
