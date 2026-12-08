@@ -304,11 +304,12 @@ async function refresh() {
       const pnlText = formatPnl(p.unrealized_pnl);
       const currentPriceText = p.mark_price == null ? 'Unavailable' : `${formatPrice(p.mark_price)} USD`;
       const entryPriceText = p.entry_price == null ? 'Unavailable' : `${formatPrice(p.entry_price)} USD`;
-      const targetText = p.target_price == null ? 'Unavailable' : `${p.target_type} ? ${formatPrice(p.target_price)} USD`;
+      const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
+      const candleTargetText = p.candle_target == null ? 'Not active' : `${formatPrice(p.candle_target)} USD`;
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
       const closeColor = p.size > 0 ? 'close-long' : 'close-short';
       const closeLabel = manualClose ? 'Cancel maker close' : 'Close trade';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade ${closeColor}" onclick="closeTrade('${p.symbol}', ${Boolean(manualClose)})">${closeLabel}</button></div><div class="open-trade-details">Entry price: ${entryPriceText}<br>Running price (mark): ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Fixed SL: ${stopText}<br>Target (nearest): ${targetText}</div>${pendingText}${manualCloseText}</div>`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade ${closeColor}" onclick="closeTrade('${p.symbol}', ${Boolean(manualClose)})">${closeLabel}</button></div><div class="open-trade-details">Entry price: ${entryPriceText}<br>Running price (mark): ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Fixed SL: ${stopText}<br>1:3 target: ${riskTargetText}<br>35-candle target: ${candleTargetText}</div>${pendingText}${manualCloseText}</div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -1052,22 +1053,12 @@ def build_status_snapshot() -> dict[str, Any]:
                     except (TypeError, ValueError):
                         pass
                 candle_target = get_35_candle_target(symbol, target_timeframe, position_size, entry_price)
-                available_targets = []
-                if risk_reward_target is not None:
-                    available_targets.append((risk_reward_target, "1:3"))
-                if candle_target is not None:
-                    available_targets.append((candle_target, "35-candle"))
-                target_price, target_type = (None, None)
-                if entry_price is not None and available_targets:
-                    target_price, target_type = min(
-                        available_targets, key=lambda item: abs(item[0] - entry_price)
-                    )
                 margin_position = margined.get(symbol, {})
                 return {"symbol": symbol, "size": position_size,
                         "entry_price": entry_price,
                         "mark_price": mark_price,
-                        "target_price": target_price,
-                        "target_type": target_type,
+                        "risk_reward_target": risk_reward_target,
+                        "candle_target": candle_target,
                         "pending_order": pending_order,
                         "manual_close_order": manual_close_order,
                         "unrealized_pnl": margin_position.get("unrealized_pnl"),
