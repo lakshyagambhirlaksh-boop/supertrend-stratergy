@@ -241,6 +241,8 @@ async function refresh() {
       const pendingEntries = d.positions.filter(p => p.phase === 'entry_pending');
       $('positions').innerHTML = openPositions.length ? openPositions.map(p => {
       const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
+      const strikeValue = Number(p.strike);
+      const strikeText = `${p.direction === 'bullish' ? 'P' : 'C'} ${Number.isInteger(strikeValue) ? strikeValue.toFixed(0) : formatPrice(p.strike)} USD`;
       const pnlValue = p.unrealized_pnl == null ? NaN : Number(p.unrealized_pnl);
       const pnlText = Number.isFinite(pnlValue) ? formatPnl(pnlValue) : 'unavailable';
       const pnlClass = !Number.isFinite(pnlValue) || pnlValue === 0 ? 'pnl-flat' : pnlValue > 0 ? 'pnl-positive' : 'pnl-negative';
@@ -252,7 +254,7 @@ async function refresh() {
             const legClass = !Number.isFinite(legValue) || legValue === 0 ? 'pnl-flat' : legValue > 0 ? 'pnl-positive' : 'pnl-negative';
             return `${escapeHtml(leg.label)}: ${escapeHtml(leg.side)} ${escapeHtml(leg.size)} · ${escapeHtml(leg.symbol)} · <span class="${legClass}">${escapeHtml(legPnl)}</span>`;
           }).join('<br>')}` : '';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="open-trade-details">Strike: ${formatPrice(p.strike)} USD<br>Target: ${riskTargetText}<br>Running P&amp;L: <span class="${pnlClass}">${escapeHtml(pnlText)}</span><br>Hedge: ${escapeHtml(hedgeStatus)}${hedgeLegs}</div></div>`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="open-trade-details">Strike: ${strikeText}<br>Target: ${riskTargetText}<br>Running P&amp;L: <span class="${pnlClass}">${escapeHtml(pnlText)}</span><br>Hedge: ${escapeHtml(hedgeStatus)}${hedgeLegs}</div></div>`;
       }).join('') : '<p class="note">No confirmed open strategy trades.</p>';
       if (pendingEntries.length) {
         $('positions').innerHTML += pendingEntries.map(p => `<p class="note">${escapeHtml(p.asset || p.symbol)} entry order is pending; no filled position is confirmed yet.</p>`).join('');
