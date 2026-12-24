@@ -1,0 +1,21 @@
+[Unit]
+Description=Delta BTC/ETH Options EMA Trading Bot
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+WorkingDirectory=/root/supertrend-stratergy
+EnvironmentFile=-/root/supertrend-stratergy/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/root/supertrend-stratergy/.venv/bin/python -u /root/supertrend-stratergy/options_ema_bot.py
+Restart=always
+RestartSec=5
+TimeoutStopSec=40
+KillSignal=SIGTERM
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

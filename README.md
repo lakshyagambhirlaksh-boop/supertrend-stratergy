@@ -30,6 +30,8 @@ Open `http://127.0.0.1:8765`. The dashboard uses the Flask page and keeps its co
 
 The dashboard's Start button is gated by `ENABLE_LIVE_TRADING=true`. Starting a live strategy can submit real options and futures orders. The code does not start trading automatically on app launch.
 
+On the VPS, `deploy/supertrend-options-bot.service` runs the trading process separately from the dashboard. Start enables the service for reboot and starts it; Stop disables it and stops it. Systemd restarts an unexpected bot exit, while the bot's saved trade state is retained for recovery. This reduces interruption risk but cannot prevent downtime from VPS, network, or Delta outages.
+
 ## Streamlit
 
 `streamlit_app.py` provides a matching gold-styled view. Add `DELTA_API_KEY`, `DELTA_API_SECRET`, `DELTA_API_BASE`, and `ENABLE_LIVE_TRADING` to Streamlit app secrets if using it there.

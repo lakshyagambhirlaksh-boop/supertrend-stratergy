@@ -36,6 +36,8 @@ ROOT = Path(__file__).resolve().parent
 BOT_PATH = ROOT / "options_ema_bot.py"
 OPTIONS_STATE_PATH = ROOT / ".options_ema_state.json"
 LOG_PATH = ROOT / "strategy.log"
+BOT_SERVICE = os.getenv("OPTIONS_BOT_SERVICE", "supertrend-options-bot.service")
+USE_SYSTEMD_BOT = os.name == "posix" and Path("/run/systemd/system").exists()
 HOST = os.getenv("DASHBOARD_HOST", "127.0.0.1")
 PORT = int(os.getenv("DASHBOARD_PORT", "8765"))
 SUPPORTED_SYMBOLS = ("BTC", "ETH")
@@ -437,6 +439,10 @@ refresh(); setInterval(refresh, 5000);
 
 
 def process_is_running() -> bool:
+    global bot_pid
+    if USE_SYSTEMD_BOT:
+        bot_pid = find_existing_bot_pid()
+        return bot_pid is not None
     if bot_process is not None:
         return bot_process.poll() is None
     if bot_pid is None:
@@ -525,6 +531,14 @@ def bot_watchdog() -> None:
         time.sleep(1)
         with state_lock:
             if not strategy_requested_running:
+                continue
+            if USE_SYSTEMD_BOT:
+                # The independent systemd unit restarts crashed bots and
+                # starts enabled bots again after a VPS reboot.
+                if not process_is_running():
+                    last_error = "Trading bot is restarting under systemd."
+                else:
+                    last_error = None
                 continue
             now = time.monotonic()
             if process_is_running():
@@ -1096,8 +1110,17 @@ def start():
         env["TRADE_SYMBOLS"] = segment
         env["LOTS_PER_SEGMENT"] = str(lots)
         try:
-            strategy_environment = env.copy()
-            bot_process = launch_bot(strategy_environment)
+            persist_settings({"TIMEFRAME": timeframe, "TRADE_SYMBOLS": segment,
+                              "LOTS_PER_SEGMENT": str(lots)})
+            if USE_SYSTEMD_BOT:
+                subprocess.run(["systemctl", "enable", "--now", BOT_SERVICE],
+                               check=True, capture_output=True, text=True, timeout=30)
+                strategy_environment = None
+                bot_process = None
+                bot_pid = find_existing_bot_pid()
+            else:
+                strategy_environment = env.copy()
+                bot_process = launch_bot(strategy_environment)
             strategy_requested_running = True
             stopping_requested = False
             restart_delay_seconds = 5
@@ -1108,9 +1131,8 @@ def start():
             selected_timeframe = timeframe
             selected_segment = segment
             selected_sizes = {"LOTS_PER_SEGMENT": lots}
-            persist_settings({"TIMEFRAME": timeframe, "TRADE_SYMBOLS": segment, "LOTS_PER_SEGMENT": str(lots)})
             last_error = None
-        except OSError as exc:
+        except (OSError, subprocess.SubprocessError) as exc:
             bot_process = None
             bot_pid = None
             strategy_requested_running = False
@@ -1147,6 +1169,26 @@ def stop():
         strategy_requested_running = False
         strategy_environment = None
         restart_at = 0.0
+        if USE_SYSTEMD_BOT:
+            pid = find_existing_bot_pid()
+            try:
+                subprocess.run(["systemctl", "disable", "--now", BOT_SERVICE],
+                               check=True, capture_output=True, text=True, timeout=45)
+            except (OSError, subprocess.SubprocessError) as exc:
+                strategy_requested_running = was_requested
+                return jsonify(error=f"Could not stop the systemd strategy service: {exc}"), 500
+            bot_process = None
+            bot_pid = pid
+            stopping_requested = pid is not None
+            if pid is None:
+                active_timeframe = None
+                active_segment = None
+                last_error = None
+                stopping_requested = False
+                return jsonify(ok=True, stopped=was_requested, stopping=False)
+            threading.Thread(target=finish_stop, args=(None, pid),
+                             name="strategy-stop-cleanup", daemon=True).start()
+            return jsonify(ok=True, stopping=True, positions_left_open=True)
         if not process_is_running():
             bot_process = None
             bot_pid = None
