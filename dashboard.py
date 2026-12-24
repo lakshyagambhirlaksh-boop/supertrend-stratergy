@@ -1,4 +1,4 @@
-"""Local web dashboard for the Delta BTC/ETH options EMA strategy."""
+﻿"""Local web dashboard for the Delta BTC/ETH options EMA strategy."""
 
 from __future__ import annotations
 
@@ -184,12 +184,12 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta BTC/ETH Options EMA Strategy</h1><p class="sub">BTC and ETH options with futures hedging · completed EMA 9/21 trend · nearest expiry</p></div>
-    <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checking…</div></div>
+    <div><h1>Delta BTC/ETH Options EMA Strategy</h1><p class="sub">BTC and ETH options with futures hedging Â· completed EMA 9/21 trend Â· nearest expiry</p></div>
+    <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checkingâ€¦</div></div>
   </div>
   <div class="grid">
     <section class="card">
-      <div class="label">Strategy status</div><div id="status" class="state off">Loading…</div>
+      <div class="label">Strategy status</div><div id="status" class="state off">Loadingâ€¦</div>
       <p id="live" class="note"></p>
       <div style="margin-top:18px">
         <label for="timeframe" class="label">EMA trend timeframe</label><br>
@@ -215,7 +215,7 @@ PAGE = r'''<!doctype html>
     </section>
     <section class="card positions-card">
       <div class="label">Open strategy trades</div>
-      <div id="positions"><p class="note">Loading positions…</p></div>
+      <div id="positions"><p class="note">Loading positionsâ€¦</p></div>
     </section>
     <section class="card wide">
       <div class="label">Strategy rules</div>
@@ -223,15 +223,15 @@ PAGE = r'''<!doctype html>
     </section>
     <section class="card connection-card">
       <div class="connection-grid">
-        <div><div class="label">Public IP address used for Delta</div><div id="publicIp" class="connection-value">Checking…</div></div>
-        <div><div class="label">Delta account balance (INR)</div><div id="accountBalance" class="connection-value">Loadingâ€¦</div></div>
+        <div><div class="label">Public IP address used for Delta</div><div id="publicIp" class="connection-value">Checkingâ€¦</div></div>
+        <div><div class="label">Delta account balance (INR)</div><div id="accountBalance" class="connection-value">LoadingÃ¢â‚¬Â¦</div></div>
       </div>
       <p class="note">If your Delta API key has an IP whitelist, add this public IP address there.</p>
     </section>
     <section class="card wide">
       <div class="label">Recent trade activity</div>
       <p class="note">Latest Delta fills for the supported segments.</p>
-      <div id="tradeActivity" class="activity-table-wrap">Loading trade historyâ€¦</div>
+      <div id="tradeActivity" class="activity-table-wrap">Loading trade historyÃ¢â‚¬Â¦</div>
     </section>
   </div>
 </main>
@@ -247,7 +247,7 @@ async function refresh() {
   refreshing = true;
   try {
     const r = await fetch('/api/status'); const d = await r.json();
-    const healthSuffix = d.bot_health === 'RETRYING' ? ' · RETRYING' : d.bot_health === 'RESTARTING' ? ' · RESTARTING' : d.bot_health === 'STOPPING' ? ' · STOPPING' : ` · ${d.timeframe}`;
+    const healthSuffix = d.bot_health === 'RETRYING' ? ' Â· RETRYING' : d.bot_health === 'RESTARTING' ? ' Â· RESTARTING' : d.bot_health === 'STOPPING' ? ' Â· STOPPING' : ` Â· ${d.timeframe}`;
     $('status').textContent = d.running ? `RUNNING${healthSuffix}` : 'STOPPED';
     $('status').className = `state ${d.running ? 'on' : 'off'}`;
     $('live').textContent = d.running && d.bot_health === 'STOPPING'
@@ -277,16 +277,16 @@ async function refresh() {
     updateLotVisibility();
     const trendRows = Object.entries(d.trends || {});
     $('trendStatus').textContent = trendRows.length
-      ? 'EMA trend: ' + trendRows.map(([asset, t]) => `${asset} ${String(t.direction || 'unknown').toUpperCase()} · EMA 9 ${formatPrice(t.ema9)} / EMA 21 ${formatPrice(t.ema21)}`).join(' | ')
+      ? 'EMA trend: ' + trendRows.map(([asset, t]) => `${asset} ${String(t.direction || 'unknown').toUpperCase()} Â· EMA 9 ${formatPrice(t.ema9)} / EMA 21 ${formatPrice(t.ema21)}`).join(' | ')
       : 'EMA trend: waiting for the strategy to read completed candles.';
     if (d.positions_error) $('positions').innerHTML = `<p class="error">Could not read Delta positions: ${escapeHtml(d.positions_error)}</p>`;
     else {
       const openPositions = d.positions.filter(p => Number(p.size) !== 0);
       $('positions').innerHTML = openPositions.length ? openPositions.map(p => {
       const pending = p.pending_order;
-      const pendingText = pending ? `<small class="pending-order">ORDER PENDING · ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
+      const pendingText = pending ? `<small class="pending-order">ORDER PENDING Â· ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
       const manualClose = p.manual_close_order;
-      const manualCloseText = manualClose ? `<small class="pending-order">MAKER CLOSE · REPRICE ${manualClose.reprice_attempts}/10 · ${formatPrice(manualClose.limit_price)} USD</small>` : '';
+      const manualCloseText = manualClose ? `<small class="pending-order">MAKER CLOSE Â· REPRICE ${manualClose.reprice_attempts}/10 Â· ${formatPrice(manualClose.limit_price)} USD</small>` : '';
       const pnlText = formatPnl(p.unrealized_pnl);
       const currentPriceText = p.mark_price == null ? 'Unavailable' : `${formatPrice(p.mark_price)} USD`;
       const entryPriceText = p.entry_price == null ? 'Unavailable' : `${formatPrice(p.entry_price)} USD`;
@@ -307,7 +307,7 @@ async function refresh() {
       ? new Intl.NumberFormat('en-IN', {style:'currency', currency:'INR', minimumFractionDigits:2, maximumFractionDigits:2}).format(inrBalance)
       : 'Unavailable';
     $('accountBalance').className = `connection-value ${hasInrBalance ? '' : 'error'}`;
-    $('accountBalance').title = d.balance_error || 'Delta USD wallet balance converted at the fixed rate of ₹85 per USD.';
+    $('accountBalance').title = d.balance_error || 'Delta USD wallet balance converted at the fixed rate of â‚¹85 per USD.';
     const tradeRows = d.trade_activity || [];
     if (d.trade_activity_error) {
       $('tradeActivity').innerHTML = `<p class="error">Could not read Delta fills: ${escapeHtml(d.trade_activity_error)}</p>`;
@@ -317,10 +317,10 @@ async function refresh() {
       $('tradeActivity').innerHTML = `<table class="activity-table"><thead><tr><th>Time (IST)</th><th>Segment</th><th>Entry</th><th>Side</th><th>Maker/Taker</th><th>Reason</th><th>Entry price</th><th>Exit price</th><th>Realized P&amp;L</th></tr></thead><tbody>${tradeRows.map(t => {
         const stopHit = String(t.event).includes('SL HIT');
         const isExit = stopHit || String(t.event).includes('EXIT') || String(t.event).includes('CLOSE');
-        const side = String(t.event).includes('LONG') ? 'LONG' : String(t.event).includes('SHORT') ? 'SHORT' : '—';
-        const pnl = t.realized_pnl === null || t.realized_pnl === undefined ? '—' : formatActivityPnl(t.realized_pnl, t.currency);
+        const side = String(t.event).includes('LONG') ? 'LONG' : String(t.event).includes('SHORT') ? 'SHORT' : 'â€”';
+        const pnl = t.realized_pnl === null || t.realized_pnl === undefined ? 'â€”' : formatActivityPnl(t.realized_pnl, t.currency);
         const liquidityRole = ['maker', 'taker'].includes(String(t.role).toLowerCase()) ? String(t.role).toUpperCase() : 'Unknown';
-        return `<tr><td>${escapeHtml(t.time)}</td><td>${escapeHtml(t.symbol)}</td><td class="${isExit ? 'activity-exit' : 'activity-entry'}">${stopHit ? 'SL HIT' : isExit ? 'CLOSE' : 'OPEN'}</td><td>${side}</td><td>${liquidityRole}</td><td>${t.entry_price == null ? '—' : formatPrice(t.entry_price)}</td><td>${t.exit_price == null ? '—' : formatPrice(t.exit_price)}</td><td>${escapeHtml(pnl)}</td></tr>`;
+        return `<tr><td>${escapeHtml(t.time)}</td><td>${escapeHtml(t.symbol)}</td><td class="${isExit ? 'activity-exit' : 'activity-entry'}">${stopHit ? 'SL HIT' : isExit ? 'CLOSE' : 'OPEN'}</td><td>${side}</td><td>${liquidityRole}</td><td>${t.entry_price == null ? 'â€”' : formatPrice(t.entry_price)}</td><td>${t.exit_price == null ? 'â€”' : formatPrice(t.exit_price)}</td><td>${escapeHtml(pnl)}</td></tr>`;
       }).join('')}</tbody></table>`;
       $('tradeActivity').querySelectorAll('tbody tr').forEach((row, index) => {
         const reasonCell = document.createElement('td');
@@ -334,7 +334,7 @@ async function refresh() {
 function escapeHtml(s) { return String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c])); }
 function formatPrice(value) { const price = Number(value); return Number.isFinite(price) ? price.toFixed(2) : 'unavailable'; }
 function formatPnl(value) { const pnl = Number(value); return Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}` : 'unavailable'; }
-function formatActivityPnl(value, currency) { const pnl = Number(value); return Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} ${currency || 'USD'}` : '—'; }
+function formatActivityPnl(value, currency) { const pnl = Number(value); return Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} ${currency || 'USD'}` : 'â€”'; }
 function selectedSymbols() {
   return ['BTC','ETH'].filter(symbol =>
     document.querySelector(`.segment-check[value="${symbol}"]`).checked);
@@ -349,7 +349,7 @@ async function submitSegments() {
   submittingSegments = true;
   $('submitSegments').disabled = true;
   $('segmentSummary').className = 'note';
-  $('segmentSummary').textContent = 'Saving selected segments…';
+  $('segmentSummary').textContent = 'Saving selected segmentsâ€¦';
   try {
     const r = await fetch('/api/settings', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({timeframe:$('timeframe').value,segment:symbols.join(',')})});
     const d = await r.json();
@@ -369,7 +369,7 @@ function updateLotVisibility() {}
 function updateLotSummary(message) {
   const lots = Number($('lotsPerSegment').value);
   const count = selectedSymbols().length;
-  $('lotSummary').textContent = message || `Each selected segment: ${Number.isInteger(lots) && lots > 0 ? lots : '—'} lot${lots === 1 ? '' : 's'} (${count} segment${count === 1 ? '' : 's'} selected). This setting applies when you next start the strategy.`;
+  $('lotSummary').textContent = message || `Each selected segment: ${Number.isInteger(lots) && lots > 0 ? lots : 'â€”'} lot${lots === 1 ? '' : 's'} (${count} segment${count === 1 ? '' : 's'} selected). This setting applies when you next start the strategy.`;
 }
 async function submitLotSize() {
   const symbols = selectedSymbols();
@@ -411,9 +411,9 @@ async function startBot() {
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
   if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? Size: ${sizeText}. Bullish sells a put; bearish sells a call. It uses the nearest expiry, premium floor and 1% OTM filter. An 80% premium decay closes an unhedged short. At the strike trigger it opens opposite futures and buys the same-strike opposite option, then holds to expiry. All orders are post-only maker limits and may remain unfilled.`)) return;
-  $('status').textContent = 'RUNNING · STARTING';
+  $('status').textContent = 'RUNNING Â· STARTING';
   $('status').className = 'state on';
-  $('live').textContent = 'Starting the strategy and connecting to Delta…';
+  $('live').textContent = 'Starting the strategy and connecting to Deltaâ€¦';
   $('start').disabled = true;
   $('stop').disabled = false;
   try {
@@ -483,7 +483,7 @@ $('selectAllSegments').addEventListener('change', () => {
   updateLotVisibility();
 });
 $("lotsPerSegment").addEventListener('input', () => { lotSizeDirty = true; updateLotSummary(); });
-refresh(); setInterval(refresh, 2000);
+refresh(); setInterval(refresh, 5000);
 </script>
 </body></html>'''
 
@@ -618,7 +618,7 @@ def parse_fill_time(value: Any) -> tuple[float, str]:
         moment = moment.astimezone(TRADE_TIMEZONE)
         return moment.timestamp(), moment.strftime("%d-%b %H:%M:%S")
     except (TypeError, ValueError, OverflowError, OSError):
-        return 0.0, "—"
+        return 0.0, "â€”"
 
 
 def read_strategy_reason_events() -> list[tuple[str, str]]:
@@ -1004,14 +1004,14 @@ def status():
             "sizes": selected_sizes,
             "live_enabled": LIVE_TRADING,
             "positions": [],
-            "positions_error": "Loading live data from Delta…",
+            "positions_error": "Loading live data from Deltaâ€¦",
             "public_ip": None,
             "public_ip_error": None,
-            "api_error": "Loading Delta account connection…" if API_KEY and API_SECRET else "Add Delta API credentials to .env.",
+            "api_error": "Loading Delta account connectionâ€¦" if API_KEY and API_SECRET else "Add Delta API credentials to .env.",
             "inr_balance": None,
-            "balance_error": "Loading INR account balance from Delta…" if API_KEY and API_SECRET else "Add Delta API credentials to .env to read the account balance.",
+            "balance_error": "Loading INR account balance from Deltaâ€¦" if API_KEY and API_SECRET else "Add Delta API credentials to .env to read the account balance.",
             "trade_activity": [],
-            "trade_activity_error": "Loading recent fills from Delta…" if API_KEY and API_SECRET else "Add Delta API credentials to .env to show positions.",
+            "trade_activity_error": "Loading recent fills from Deltaâ€¦" if API_KEY and API_SECRET else "Add Delta API credentials to .env to show positions.",
             "last_error": last_error,
             "supported_timeframes": list(SUPPORTED_TIMEFRAMES),
             "trends": {},
@@ -1222,3 +1222,4 @@ if __name__ == "__main__":
     threading.Thread(target=bot_watchdog, name="strategy-watchdog", daemon=True).start()
     threading.Thread(target=refresh_status_cache, name="delta-status-cache", daemon=True).start()
     app.run(host=HOST, port=PORT, debug=False, threaded=True, use_reloader=False)
+
