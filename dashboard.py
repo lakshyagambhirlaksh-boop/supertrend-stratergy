@@ -1,4 +1,4 @@
-"""Local web dashboard for the Delta EMA-trend breakout bot."""
+"""Local web dashboard for the Delta BTC/ETH options EMA strategy."""
 
 from __future__ import annotations
 
@@ -24,33 +24,26 @@ import requests
 
 load_dotenv()
 
-from macd_delta_bot import (  # noqa: E402
+from options_ema_bot import (  # noqa: E402
     API_KEY,
     API_SECRET,
     API_BASE,
     LIVE_TRADING,
-    cancel_order,
-    get_position,
-    get_position_details,
-    get_product_id,
-    get_mark_price,
-    get_strategy_open_orders,
-    order_age_seconds,
-    place_post_only_limit_order,
-    reprice_post_only_order,
     signed_request,
 )
 
 ROOT = Path(__file__).resolve().parent
-BOT_PATH = ROOT / "macd_delta_bot.py"
+BOT_PATH = ROOT / "options_ema_bot.py"
+OPTIONS_STATE_PATH = ROOT / ".options_ema_state.json"
 LOG_PATH = ROOT / "strategy.log"
 HOST = os.getenv("DASHBOARD_HOST", "127.0.0.1")
 PORT = int(os.getenv("DASHBOARD_PORT", "8765"))
-SUPPORTED_SYMBOLS = ("BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
+SUPPORTED_SYMBOLS = ("BTC", "ETH")
 SUPPORTED_SEGMENTS = {",".join(c) for size in range(1, len(SUPPORTED_SYMBOLS) + 1) for c in combinations(SUPPORTED_SYMBOLS, size)}
+SUPPORTED_TIMEFRAMES = ("10m", "15m", "1h", "4h")
 
 app = Flask(__name__)
-log = logging.getLogger("delta-macd-dashboard")
+log = logging.getLogger("delta-options-ema-dashboard")
 state_lock = threading.Lock()
 bot_process: subprocess.Popen[str] | None = None
 bot_pid: int | None = None
@@ -62,8 +55,10 @@ restart_at = 0.0
 last_bot_launch_at = 0.0
 active_timeframe: str | None = None
 active_segment: str | None = None
-selected_timeframe = "15m"
-selected_segment = os.getenv("TRADE_SYMBOLS", "BTCUSD,ETHUSD,SOLUSD,XRPUSD,BNBUSD,XAUTUSD,SNDKBUSD,SOXLBUSD,MVLLBUSD").strip().upper()
+selected_timeframe = os.getenv("TIMEFRAME", "1h").strip().lower()
+if selected_timeframe not in SUPPORTED_TIMEFRAMES:
+    selected_timeframe = "1h"
+selected_segment = os.getenv("TRADE_SYMBOLS", "BTC,ETH").strip().upper()
 selected_sizes = {
     "ETH_SIZE": int(os.getenv("ETH_SIZE", "1")),
     "SOL_SIZE": int(os.getenv("SOL_SIZE", "1")),
@@ -151,7 +146,7 @@ PAGE = r'''<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Delta Breakout Strategy (748)</title>
+  <title>Delta BTC/ETH Options EMA Strategy</title>
   <style>
     :root { color-scheme: light; --bg:#e8c96f; --panel:#fff8e5; --line:#d6b858; --muted:#75602b; --text:#3d300e; --green:#08784f; --red:#c62848; --blue:#315fba; }
     * { box-sizing:border-box; } body { margin:0; font:15px/1.5 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--text); }
@@ -189,7 +184,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta Breakout Strategy (748)</h1><p class="sub">BTC, ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXL and MVLL perpetuals · 1h EMA 50/200 trend · 15m 20-candle breakout</p></div>
+    <div><h1>Delta BTC/ETH Options EMA Strategy</h1><p class="sub">BTC and ETH options with futures hedging · completed EMA 9/21 trend · nearest expiry</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checking…</div></div>
   </div>
   <div class="grid">
@@ -197,23 +192,17 @@ PAGE = r'''<!doctype html>
       <div class="label">Strategy status</div><div id="status" class="state off">Loading…</div>
       <p id="live" class="note"></p>
       <div style="margin-top:18px">
-        <label for="timeframe" class="label">Entry / trend timeframes</label><br>
-        <select id="timeframe"><option value="15m">15m entry / 1h EMA filter</option></select>
+        <label for="timeframe" class="label">EMA trend timeframe</label><br>
+        <select id="timeframe"><option value="10m">10 minutes</option><option value="15m">15 minutes</option><option value="1h">1 hour</option><option value="4h">4 hours</option></select>
         <div class="label" style="margin-top:10px">Trading segments</div>
         <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:6px">
           <label><input id="selectAllSegments" type="checkbox" style="width:16px"> Select all</label>
-          <label><input class="segment-check" type="checkbox" value="SOXLBUSD" style="width:16px"> SOXLBUSD</label>
-          <label><input class="segment-check" type="checkbox" value="MVLLBUSD" style="width:16px"> MVLLBUSD</label>
-          <label><input class="segment-check" type="checkbox" value="BTCUSD" style="width:16px"> BTC</label>
-          <label><input class="segment-check" type="checkbox" value="ETHUSD" style="width:16px"> ETH</label>
-          <label><input class="segment-check" type="checkbox" value="SOLUSD" style="width:16px"> SOL</label>
-          <label><input class="segment-check" type="checkbox" value="XRPUSD" style="width:16px"> XRP</label>
-          <label><input class="segment-check" type="checkbox" value="BNBUSD" style="width:16px"> BNB</label>
-          <label><input class="segment-check" type="checkbox" value="XAUTUSD" style="width:16px"> XAUT</label>
-          <label><input class="segment-check" type="checkbox" value="SNDKBUSD" style="width:16px"> SNDKBUSD</label>
+          <label><input class="segment-check" type="checkbox" value="BTC" style="width:16px"> BTC options + futures</label>
+          <label><input class="segment-check" type="checkbox" value="ETH" style="width:16px"> ETH options + futures</label>
         </div>
         <button id="submitSegments" onclick="submitSegments()">Submit segments</button>
         <p id="segmentSummary" class="note">Selected segments apply the next time you start the strategy.</p>
+        <div id="trendStatus" class="note">EMA trend: waiting for Delta candles.</div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin:12px 0">
           <label id="lotsField" class="label">Lots for each selected segment<br><input id="lotsPerSegment" type="number" min="1" max="10000" step="1" value="1"></label>
         </div>
@@ -229,8 +218,8 @@ PAGE = r'''<!doctype html>
       <div id="positions"><p class="note">Loading positions…</p></div>
     </section>
     <section class="card wide">
-      <div class="label">Trend breakout rules</div>
-      <p class="note">Use completed 1h candles for trend: EMA 50 above EMA 200 allows longs; EMA 50 below EMA 200 allows shorts. Enter only when a completed 15m candle closes above the previous 20 candles’ high or below their low in the trend direction. The fixed stop is the low/high of the latest two completed 15m candles; target is 2R.</p>
+      <div class="label">Strategy rules</div>
+      <p class="note">Completed-candle EMA 9/21 trend: bullish sells an OTM put; bearish sells an OTM call. The nearest expiry is used, at least 1% OTM, with last premium above ETH $3 / BTC $100. Buy it back after 80% premium decay unless hedged. If the underlying reaches the strike trigger (ETH 10 points, BTC 100 points), open the opposite futures side and buy the opposite option at the same strike. After hedging, hold through expiry and close futures at 5:30 PM IST.</p>
     </section>
     <section class="card connection-card">
       <div class="connection-grid">
@@ -286,6 +275,10 @@ async function refresh() {
     }
     updateLotSummary();
     updateLotVisibility();
+    const trendRows = Object.entries(d.trends || {});
+    $('trendStatus').textContent = trendRows.length
+      ? 'EMA trend: ' + trendRows.map(([asset, t]) => `${asset} ${String(t.direction || 'unknown').toUpperCase()} · EMA 9 ${formatPrice(t.ema9)} / EMA 21 ${formatPrice(t.ema21)}`).join(' | ')
+      : 'EMA trend: waiting for the strategy to read completed candles.';
     if (d.positions_error) $('positions').innerHTML = `<p class="error">Could not read Delta positions: ${escapeHtml(d.positions_error)}</p>`;
     else {
       const openPositions = d.positions.filter(p => Number(p.size) !== 0);
@@ -301,11 +294,11 @@ async function refresh() {
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
       const closeColor = p.size > 0 ? 'close-long' : 'close-short';
       const closeLabel = manualClose ? 'Cancel maker close' : 'Close trade';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.symbol} · ${p.size > 0 ? 'LONG' : 'SHORT'} · ${Math.abs(p.size)} lots</strong><button class="close-trade ${closeColor}" onclick="closeTrade('${p.symbol}', ${Boolean(manualClose)})">${closeLabel}</button></div><div class="open-trade-details">Entry price: ${entryPriceText}<br>Running price (mark): ${currentPriceText}<br>Running P&amp;L: ${pnlText}<br>Fixed SL: ${stopText}<br>2R target: ${riskTargetText}</div>${pendingText}${manualCloseText}</div>`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.asset || p.symbol} &middot; SHORT ${p.direction === 'bullish' ? 'PUT' : 'CALL'} &middot; ${Math.abs(p.size)} lots</strong></div><div class="open-trade-details">Option: ${escapeHtml(p.symbol)}<br>Strike: ${formatPrice(p.strike)} USD<br>Entry premium: ${entryPriceText} USD<br>Current premium: ${currentPriceText} USD<br>80% decay target: ${riskTargetText} USD<br>Hedge: ${p.hedge_open ? 'OPEN &middot; held to expiry' : 'not triggered'}<br>Futures hedge: ${p.future_symbol ? `${escapeHtml(p.future_side)} ${escapeHtml(p.future_symbol)}` : 'not open'}<br>Option hedge: ${escapeHtml(p.hedge_option_symbol || 'not open')}<br>Expiry: ${escapeHtml(p.expiry || 'unavailable')}<br>State: ${escapeHtml(p.phase || 'unknown')}</div></div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
-    $('apiConnection').textContent = d.positions_error ? 'DISCONNECTED' : 'CONNECTED';
-    $('apiConnection').className = `connection-value ${d.positions_error ? 'error' : 'on'}`;
+    $('apiConnection').textContent = d.api_error ? 'DISCONNECTED' : 'CONNECTED';
+    $('apiConnection').className = `connection-value ${d.api_error ? 'error' : 'on'}`;
     $('publicIp').textContent = d.public_ip || 'Unavailable';
     $('publicIp').className = `connection-value ${d.public_ip ? '' : 'error'}`;
     const inrBalance = Number(d.inr_balance);
@@ -343,7 +336,7 @@ function formatPrice(value) { const price = Number(value); return Number.isFinit
 function formatPnl(value) { const pnl = Number(value); return Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}$${pnl.toFixed(2)}` : 'unavailable'; }
 function formatActivityPnl(value, currency) { const pnl = Number(value); return Number.isFinite(pnl) ? `${pnl >= 0 ? '+' : ''}${pnl.toFixed(2)} ${currency || 'USD'}` : '—'; }
 function selectedSymbols() {
-  return ['BTCUSD','ETHUSD','SOLUSD','XRPUSD','BNBUSD','XAUTUSD','SNDKBUSD','SOXLBUSD','MVLLBUSD'].filter(symbol =>
+  return ['BTC','ETH'].filter(symbol =>
     document.querySelector(`.segment-check[value="${symbol}"]`).checked);
 }
 async function submitSegments() {
@@ -417,7 +410,7 @@ async function startBot() {
   if (!Number.isInteger(lots) || lots < 1 || lots > 10000) { alert('Lots must be a whole number from 1 to 10000.'); return; }
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
-  if (!confirm(`Start LIVE trading on ${symbols.map(s => s.replace('USD','')).join(' + ')} using ${timeframe}? Size: ${sizeText}. Entry: completed 15m close beyond the previous 20-candle high/low, in the direction of the completed 1h EMA 50/200 trend. Exit: fixed stop at the latest two 15m candle swing or a 2R target. Maker limits stay pending if unfilled.`)) return;
+  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? Size: ${sizeText}. Bullish sells a put; bearish sells a call. It uses the nearest expiry, premium floor and 1% OTM filter. An 80% premium decay closes an unhedged short. At the strike trigger it opens opposite futures and buys the same-strike opposite option, then holds to expiry. All orders are post-only maker limits and may remain unfilled.`)) return;
   $('status').textContent = 'RUNNING · STARTING';
   $('status').className = 'state on';
   $('live').textContent = 'Starting the strategy and connecting to Delta…';
@@ -540,7 +533,7 @@ def adopt_existing_bot() -> None:
     bot_pid = existing_pid
     strategy_requested_running = True
     strategy_environment = os.environ.copy()
-    active_timeframe = selected_timeframe = "15m"
+    active_timeframe = selected_timeframe = os.getenv("TIMEFRAME", "1h")
     active_segment = selected_segment = strategy_environment.get(
         "TRADE_SYMBOLS", selected_segment
     ).strip().upper()
@@ -661,14 +654,12 @@ def infer_trade_reason(symbol: str, event_epoch: float,
         lower_message = message.lower()
         if "maker order timed out" in lower_message or "order placed after the 12-second maker timeout" in lower_message:
             reason = None
-        elif "position closing: rsi" in lower_message:
-            reason = "2R target"
-        elif "15m close crossed the previous 20-candle range" in lower_message:
-            reason = "20-candle breakout with 1h EMA trend"
-        elif "breakout" in lower_message:
-            reason = "20-candle breakout"
-        elif "reversed to" in lower_message:
-            reason = "Position reversed after trend-aligned breakout"
+        elif "80% premium decay" in lower_message:
+            reason = "80% option premium decay target"
+        elif "ema 9/21" in lower_message:
+            reason = "EMA 9/21 option entry"
+        elif "hedge trigger" in lower_message:
+            reason = "Strike-triggered futures and option hedge"
         else:
             continue
         event_time = datetime.strptime(clock, "%H:%M:%S").time()
@@ -934,139 +925,56 @@ def build_status_snapshot() -> dict[str, Any]:
         running = strategy_requested_running or process_alive
         bot_health, bot_message = read_bot_status()
         if stopping_requested and process_alive:
-            bot_health = "STOPPING"
-            bot_message = "Cancelling pending bot orders; open positions remain open."
+            bot_health, bot_message = "STOPPING", "Stopping the strategy; open positions are left as they are."
         elif running and not process_alive:
-            bot_health = "RESTARTING"
-            bot_message = last_error or "Bot process exited; waiting for automatic restart."
+            bot_health, bot_message = "RESTARTING", last_error or "Bot process exited; waiting for automatic restart."
         elif running and bot_health == "STOPPED":
-            bot_health = "STARTING"
-            bot_message = "Starting the strategy process."
+            bot_health, bot_message = "STARTING", "Starting the options strategy."
         if running and bot_health == "OK":
             last_error = None
 
     positions: list[dict[str, Any]] = []
-    positions_error = None
-    trade_activity: list[dict[str, Any]] = []
-    trade_activity_error = None
-    if API_KEY and API_SECRET:
-        try:
-            symbols = ("BTCUSD", "ETHUSD", "SOLUSD", "XRPUSD", "BNBUSD", "XAUTUSD", "SNDKBUSD", "SOXLBUSD", "MVLLBUSD")
-            # Product metadata is static and was being fetched again on every
-            # two-second dashboard poll. Resolve once, in parallel, then reuse.
-            product_ids = get_dashboard_product_ids(symbols)
-            trade_activity, trade_activity_error = get_recent_trade_activity(product_ids)
-            try:
-                margined = get_margined_positions(list(product_ids.values()))
-            except Exception:
-                margined = {}
-            def read_symbol(symbol: str) -> dict[str, Any]:
-                product_id = product_ids[symbol]
-                position_size, entry_price = get_position_details(product_id)
-                try:
-                    mark_price = get_mark_price(symbol) if position_size else None
-                except Exception:
-                    mark_price = None
-                try:
-                    orders = get_open_orders(product_id)
-                    bot_orders = [o for o in orders if str(o.get("client_order_id", "")).startswith("stbot-")]
-                    order = bot_orders[0] if bot_orders else None
-                    pending_order = ({
-                        "side": str(order.get("side", "")),
-                        "remaining_lots": int(order.get("unfilled_size", order.get("size", 0))),
-                        "limit_price": str(order.get("limit_price", "0")),
-                    } if order else None)
-                except Exception:
-                    orders = None
-                    pending_order = None
-                stop_loss = "unavailable" if orders is None else None
-                manual_close_order = None
-                if orders is not None:
-                    for active_order in orders:
-                        client_order_id = str(active_order.get("client_order_id", ""))
-                        if client_order_id.startswith(f"manualclose-{symbol}-"):
-                            if position_size == 0:
-                                cancel_order(product_id, active_order)
-                            else:
-                                reprice_attempts = manage_manual_close_reprice(product_id, symbol, active_order)
-                                manual_close_order = {
-                                    "side": str(active_order.get("side", "")),
-                                    "remaining_lots": int(active_order.get("unfilled_size", active_order.get("size", 0))),
-                                    "limit_price": str(active_order.get("limit_price", "0")),
-                                    "reprice_attempts": reprice_attempts,
-                                }
-                        bracket_sl = active_order.get("bracket_stop_loss_price")
-                        stop_price = active_order.get("stop_price") if active_order.get("stop_order_type") == "stop_loss_order" else None
-                        candidate = bracket_sl or stop_price
-                        if candidate not in (None, "", "0", "0.0"):
-                            stop_loss = str(candidate)
-                            break
-                risk_reward_target = None
-                if position_size and entry_price is not None and stop_loss not in (None, "unavailable"):
-                    try:
-                        stop_value = float(stop_loss)
-                        risk_distance = abs(entry_price - stop_value)
-                        if risk_distance > 0:
-                            risk_reward_target = entry_price + (2 * risk_distance * (1 if position_size > 0 else -1))
-                    except (TypeError, ValueError):
-                        pass
-                margin_position = margined.get(symbol, {})
-                return {"symbol": symbol, "size": position_size,
-                        "entry_price": entry_price,
-                        "mark_price": mark_price,
-                        "risk_reward_target": risk_reward_target,
-                        "pending_order": pending_order,
-                        "manual_close_order": manual_close_order,
-                        "unrealized_pnl": margin_position.get("unrealized_pnl"),
-                        "stop_loss": stop_loss,
-                        }
-
-            # These independent reads were sequential, so a slow Delta response
-            # for one segment delayed the entire dashboard refresh/start display.
-            with ThreadPoolExecutor(max_workers=len(symbols)) as pool:
-                positions = list(pool.map(read_symbol, symbols))
-        except Exception as exc:
-            positions_error = str(exc)
-            if trade_activity_error is None:
-                trade_activity_error = str(exc)
-    else:
-        positions_error = "Add Delta API credentials to .env to show positions."
-        trade_activity_error = positions_error
+    trends: dict[str, Any] = {}
+    positions_error = None if API_KEY and API_SECRET else "Add Delta API credentials to .env."
+    try:
+        saved = json.loads(OPTIONS_STATE_PATH.read_text(encoding="utf-8"))
+        trends = saved.get("trends") or {}
+        for asset, trade in (saved.get("trades") or {}).items():
+            option = trade.get("option") or {}
+            positions.append({
+                "symbol": option.get("symbol", asset), "asset": asset,
+                "size": -int(trade.get("lots", 0)),
+                "direction": trade.get("direction", ""),
+                "entry_price": trade.get("entry_premium"),
+                "mark_price": trade.get("last_premium"),
+                "risk_reward_target": float(trade.get("entry_premium", 0)) * 0.2,
+                "phase": trade.get("phase", ""), "strike": option.get("strike"),
+                "hedge_open": bool(trade.get("hedge_open")), "expiry": option.get("expiry"),
+                "future_symbol": (trade.get("future") or {}).get("symbol"),
+                "future_side": trade.get("future_side"),
+                "hedge_option_symbol": (trade.get("hedge_option") or {}).get("symbol"),
+            })
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError, TypeError) as exc:
+        positions_error = f"Could not read saved strategy state: {exc}"
 
     if API_KEY and API_SECRET:
         inr_balance, balance_error = get_inr_account_balance()
     else:
         inr_balance, balance_error = None, "Add Delta API credentials to .env to read the account balance."
-
-    delta_client_ip = None
-    if positions_error:
-        match = re.search(r"client_ip['\"]?\s*:\s*['\"]([^'\" ]+)", positions_error)
-        if match:
-            delta_client_ip = match.group(1)
-    if delta_client_ip:
-        public_ip, public_ip_error = delta_client_ip, None
-    else:
-        public_ip, public_ip_error = get_public_ip()
-
+    public_ip, public_ip_error = get_public_ip()
     return {
-        "running": running,
-        "process_alive": process_alive,
-        "bot_health": bot_health,
+        "running": running, "process_alive": process_alive, "bot_health": bot_health,
         "bot_message": bot_message,
         "timeframe": active_timeframe if running else selected_timeframe,
         "segment": active_segment if running else selected_segment,
-        "sizes": selected_sizes,
-        "live_enabled": LIVE_TRADING,
-        "positions": positions,
-        "positions_error": positions_error,
-        "public_ip": public_ip,
-        "public_ip_error": public_ip_error,
-        "inr_balance": inr_balance,
-        "balance_error": balance_error,
-        "trade_activity": trade_activity,
-        "trade_activity_error": trade_activity_error,
-        "last_error": last_error,
-        "supported_timeframes": ["15m"],
+        "sizes": selected_sizes, "live_enabled": LIVE_TRADING,
+        "positions": positions, "positions_error": positions_error, "trends": trends,
+        "public_ip": public_ip, "public_ip_error": public_ip_error, "api_error": balance_error,
+        "inr_balance": inr_balance, "balance_error": balance_error,
+        "trade_activity": [], "trade_activity_error": None,
+        "last_error": last_error, "supported_timeframes": list(SUPPORTED_TIMEFRAMES),
     }
 
 
@@ -1099,12 +1007,14 @@ def status():
             "positions_error": "Loading live data from Delta…",
             "public_ip": None,
             "public_ip_error": None,
+            "api_error": "Loading Delta account connection…" if API_KEY and API_SECRET else "Add Delta API credentials to .env.",
             "inr_balance": None,
             "balance_error": "Loading INR account balance from Delta…" if API_KEY and API_SECRET else "Add Delta API credentials to .env to read the account balance.",
             "trade_activity": [],
             "trade_activity_error": "Loading recent fills from Delta…" if API_KEY and API_SECRET else "Add Delta API credentials to .env to show positions.",
             "last_error": last_error,
-            "supported_timeframes": ["15m"],
+            "supported_timeframes": list(SUPPORTED_TIMEFRAMES),
+            "trends": {},
         }
     with state_lock:
         process_alive = process_is_running()
@@ -1137,8 +1047,8 @@ def set_timeframe():
     global selected_timeframe
     body = request.get_json(silent=True) or {}
     timeframe = str(body.get("timeframe", "")).lower()
-    if timeframe != "15m":
-        return jsonify(error="This strategy uses 15-minute entry candles and a 1-hour trend filter."), 400
+    if timeframe not in SUPPORTED_TIMEFRAMES:
+        return jsonify(error="Choose 10m, 15m, 1h or 4h."), 400
     with state_lock:
         if strategy_requested_running or process_is_running():
             return jsonify(error="Stop the strategy before changing timeframe."), 409
@@ -1154,13 +1064,12 @@ def set_settings():
     segment = str(body.get("segment", selected_segment)).upper()
     try:
         lots = int(body.get("lots_per_segment", selected_sizes["LOTS_PER_SEGMENT"]))
-        eth_size = sol_size = xrp_size = bnb_size = sndkb_size = soxlb_size = mvll_size = lots
     except (TypeError, ValueError):
         return jsonify(error="Lot sizes must be whole numbers."), 400
-    if timeframe != "15m":
-        return jsonify(error="This strategy uses 15-minute entry candles and a 1-hour trend filter."), 400
+    if timeframe not in SUPPORTED_TIMEFRAMES:
+        return jsonify(error="Choose 10m, 15m, 1h or 4h."), 400
     if segment not in SUPPORTED_SEGMENTS:
-        return jsonify(error="Choose one or more supported ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXLB, or MVLL segments."), 400
+        return jsonify(error="Choose BTC, ETH, or both."), 400
     if not (1 <= lots <= 10000):
         return jsonify(error="Lot sizes must be from 1 to 10000."), 400
     with state_lock:
@@ -1168,8 +1077,8 @@ def set_settings():
             return jsonify(error="Stop the strategy before changing settings."), 409
         selected_timeframe = timeframe
         selected_segment = segment
-        selected_sizes = {"ETH_SIZE": eth_size, "SOL_SIZE": sol_size, "XRP_SIZE": xrp_size, "BNB_SIZE": bnb_size, "SNDKB_SIZE": sndkb_size, "SOXLB_SIZE": soxlb_size, "MVLL_SIZE": mvll_size, "LOTS_PER_SEGMENT": lots}
-        persist_settings({"TIMEFRAME": timeframe, "TRADE_SYMBOLS": segment, "ETH_SIZE": str(eth_size), "SOL_SIZE": str(sol_size), "XRP_SIZE": str(xrp_size), "BNB_SIZE": str(bnb_size), "SNDKB_SIZE": str(sndkb_size), "SOXLB_SIZE": str(soxlb_size), "MVLL_SIZE": str(mvll_size), "LOTS_PER_SEGMENT": str(lots)})
+        selected_sizes = {"LOTS_PER_SEGMENT": lots}
+        persist_settings({"TIMEFRAME": timeframe, "TRADE_SYMBOLS": segment, "LOTS_PER_SEGMENT": str(lots)})
     return jsonify(ok=True, timeframe=timeframe, segment=segment, sizes=selected_sizes)
 
 
@@ -1180,13 +1089,14 @@ def start():
     if not LIVE_TRADING:
         return jsonify(error="Live trading is disabled. Set ENABLE_LIVE_TRADING=true in .env, then restart the dashboard."), 409
     body = request.get_json(silent=True) or {}
-    timeframe = "15m"
+    timeframe = str(body.get("timeframe", selected_timeframe)).lower()
     segment = str(body.get("segment", selected_segment)).upper()
+    if timeframe not in SUPPORTED_TIMEFRAMES:
+        return jsonify(error="Choose 10m, 15m, 1h or 4h."), 400
     if segment not in SUPPORTED_SEGMENTS:
-        return jsonify(error="Choose one or more supported ETH, SOL, XRP, BNB, XAUT, SNDKB, SOXLB, or MVLL segments."), 400
+        return jsonify(error="Choose BTC, ETH, or both."), 400
     try:
         lots = int(body.get("lots_per_segment", selected_sizes["LOTS_PER_SEGMENT"]))
-        eth_size = sol_size = xrp_size = bnb_size = sndkb_size = soxlb_size = mvll_size = lots
     except (TypeError, ValueError):
         return jsonify(error="Lot sizes must be whole numbers."), 400
     if not (1 <= lots <= 10000):
@@ -1198,13 +1108,6 @@ def start():
         env = os.environ.copy()
         env["TIMEFRAME"] = timeframe
         env["TRADE_SYMBOLS"] = segment
-        env["ETH_SIZE"] = str(eth_size)
-        env["SOL_SIZE"] = str(sol_size)
-        env["XRP_SIZE"] = str(xrp_size)
-        env["BNB_SIZE"] = str(bnb_size)
-        env["SNDKB_SIZE"] = str(sndkb_size)
-        env["SOXLB_SIZE"] = str(soxlb_size)
-        env["MVLL_SIZE"] = str(mvll_size)
         env["LOTS_PER_SEGMENT"] = str(lots)
         try:
             strategy_environment = env.copy()
@@ -1218,8 +1121,8 @@ def start():
             active_segment = segment
             selected_timeframe = timeframe
             selected_segment = segment
-            selected_sizes = {"ETH_SIZE": eth_size, "SOL_SIZE": sol_size, "XRP_SIZE": xrp_size, "BNB_SIZE": bnb_size, "SNDKB_SIZE": sndkb_size, "SOXLB_SIZE": soxlb_size, "MVLL_SIZE": mvll_size, "LOTS_PER_SEGMENT": lots}
-            persist_settings({"TIMEFRAME": timeframe, "TRADE_SYMBOLS": segment, "ETH_SIZE": str(eth_size), "SOL_SIZE": str(sol_size), "XRP_SIZE": str(xrp_size), "BNB_SIZE": str(bnb_size), "SNDKB_SIZE": str(sndkb_size), "SOXLB_SIZE": str(soxlb_size), "MVLL_SIZE": str(mvll_size), "LOTS_PER_SEGMENT": str(lots)})
+            selected_sizes = {"LOTS_PER_SEGMENT": lots}
+            persist_settings({"TIMEFRAME": timeframe, "TRADE_SYMBOLS": segment, "LOTS_PER_SEGMENT": str(lots)})
             last_error = None
         except OSError as exc:
             bot_process = None
@@ -1243,27 +1146,9 @@ def set_lot_size():
         return jsonify(error="Lot size must be from 1 to 10000."), 400
 
     with state_lock:
-        selected_sizes = {
-            "ETH_SIZE": lots,
-            "SOL_SIZE": lots,
-            "XRP_SIZE": lots,
-            "BNB_SIZE": lots,
-            "SNDKB_SIZE": lots,
-            "SOXLB_SIZE": lots,
-            "MVLL_SIZE": lots,
-            "LOTS_PER_SEGMENT": lots,
-        }
+        selected_sizes = {"LOTS_PER_SEGMENT": lots}
         sizes_to_return = selected_sizes.copy()
-        persist_settings({
-            "ETH_SIZE": str(lots),
-            "SOL_SIZE": str(lots),
-            "XRP_SIZE": str(lots),
-            "BNB_SIZE": str(lots),
-            "SNDKB_SIZE": str(lots),
-            "SOXLB_SIZE": str(lots),
-            "MVLL_SIZE": str(lots),
-            "LOTS_PER_SEGMENT": str(lots),
-        })
+        persist_settings({"LOTS_PER_SEGMENT": str(lots)})
     return jsonify(ok=True, lots_per_segment=lots, sizes=sizes_to_return, applies_next_start=True)
 
 
@@ -1310,42 +1195,7 @@ def stop():
 
 @app.post("/api/close-position")
 def close_position():
-    """Place or cancel an explicit reduce-only post-only maker close order."""
-    if not LIVE_TRADING or not API_KEY or not API_SECRET:
-        return jsonify(error="Live Delta trading is not configured."), 409
-    body = request.get_json(silent=True) or {}
-    symbol = str(body.get("symbol", "")).strip().upper()
-    if symbol not in SUPPORTED_SYMBOLS:
-        return jsonify(error="Choose a supported trading segment."), 400
-    try:
-        product_id = get_product_id(symbol)
-        all_orders = get_open_orders(product_id)
-        manual_order = next((order for order in all_orders
-                             if str(order.get("client_order_id", "")).startswith(f"manualclose-{symbol}-")), None)
-        if manual_order is not None:
-            cancel_order(product_id, manual_order)
-            return jsonify(ok=True, message=f"Pending {symbol} maker close cancelled.")
-
-        position = get_position(product_id)
-        if position == 0:
-            return jsonify(ok=True, message=f"{symbol} is already flat.")
-
-        # Cancel competing bot entry/exit limits but keep the protective stop
-        # active while the maker close waits to fill.
-        for order in get_strategy_open_orders(product_id):
-            cancel_order(product_id, order)
-
-        position = get_position(product_id)
-        if position == 0:
-            return jsonify(ok=True, message=f"{symbol} position is already closed.")
-        side = "sell" if position > 0 else "buy"
-        limit_price = place_post_only_limit_order(
-            symbol, abs(position), side, reduce_only=True, client_order_prefix="manualclose"
-        )
-        return jsonify(ok=True, message=f"Reduce-only maker close placed for {symbol} at {limit_price} USD. It will remain pending until filled.")
-    except Exception as exc:
-        log.exception("Manual close failed for %s", symbol)
-        return jsonify(error=f"Could not close {symbol}: {exc}"), 502
+    return jsonify(error="Manual close is not available in this strategy dashboard yet."), 409
 
 
 def finish_stop(process: subprocess.Popen[str] | None, pid: int | None) -> None:
