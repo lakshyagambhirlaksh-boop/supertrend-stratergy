@@ -241,10 +241,18 @@ async function refresh() {
       const pendingEntries = d.positions.filter(p => p.phase === 'entry_pending');
       $('positions').innerHTML = openPositions.length ? openPositions.map(p => {
       const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
-      const pnlValue = Number(p.unrealized_pnl);
+      const pnlValue = p.unrealized_pnl == null ? NaN : Number(p.unrealized_pnl);
       const pnlText = Number.isFinite(pnlValue) ? formatPnl(pnlValue) : 'unavailable';
       const pnlClass = !Number.isFinite(pnlValue) || pnlValue === 0 ? 'pnl-flat' : pnlValue > 0 ? 'pnl-positive' : 'pnl-negative';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="open-trade-details">Strike: ${formatPrice(p.strike)} USD<br>Target: ${riskTargetText}<br>Running P&amp;L: <span class="${pnlClass}">${escapeHtml(pnlText)}</span></div></div>`;
+      const hedgeStatus = p.hedge_status || 'NOT FILLED';
+      const hedgeLegs = ['FILLED', 'PARTIAL'].includes(hedgeStatus) && (p.hedge_legs || []).length
+        ? `<br>Positions:<br>${p.hedge_legs.map(leg => {
+            const legPnl = leg.unrealized_pnl == null ? 'unavailable' : formatPnl(leg.unrealized_pnl);
+            const legValue = leg.unrealized_pnl == null ? NaN : Number(leg.unrealized_pnl);
+            const legClass = !Number.isFinite(legValue) || legValue === 0 ? 'pnl-flat' : legValue > 0 ? 'pnl-positive' : 'pnl-negative';
+            return `${escapeHtml(leg.label)}: ${escapeHtml(leg.side)} ${escapeHtml(leg.size)} · ${escapeHtml(leg.symbol)} · <span class="${legClass}">${escapeHtml(legPnl)}</span>`;
+          }).join('<br>')}` : '';
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="open-trade-details">Strike: ${formatPrice(p.strike)} USD<br>Target: ${riskTargetText}<br>Running P&amp;L: <span class="${pnlClass}">${escapeHtml(pnlText)}</span><br>Hedge: ${escapeHtml(hedgeStatus)}${hedgeLegs}</div></div>`;
       }).join('') : '<p class="note">No confirmed open strategy trades.</p>';
       if (pendingEntries.length) {
         $('positions').innerHTML += pendingEntries.map(p => `<p class="note">${escapeHtml(p.asset || p.symbol)} entry order is pending; no filled position is confirmed yet.</p>`).join('');
@@ -877,6 +885,8 @@ def build_status_snapshot() -> dict[str, Any]:
                 "risk_reward_target": float(trade.get("entry_premium", 0)) * 0.2,
                 "phase": trade.get("phase", ""), "strike": option.get("strike"),
                 "hedge_open": bool(trade.get("hedge_open")), "expiry": option.get("expiry"),
+                "hedge_filled_size": max(int(trade.get("future_filled_size", 0)),
+                                          int(trade.get("option_hedge_filled_size", 0))),
                 "future_symbol": (trade.get("future") or {}).get("symbol"),
                 "future_side": trade.get("future_side"),
                 "hedge_option_symbol": (trade.get("hedge_option") or {}).get("symbol"),
@@ -884,6 +894,8 @@ def build_status_snapshot() -> dict[str, Any]:
                 "hedge_limit_price": trade.get("hedge_limit_price"),
                 "hedge_stop_state": (trade.get("hedge_stop_order") or {}).get("state"),
                 "unrealized_pnl": None,
+                "hedge_status": "NOT FILLED",
+                "hedge_legs": [],
             })
     except FileNotFoundError:
         pass
@@ -894,24 +906,42 @@ def build_status_snapshot() -> dict[str, Any]:
         try:
             delta_positions = get_margined_positions(sorted(live_position_ids))
             for position in positions:
-                symbols = {position.get("symbol")}
-                if position.get("future_symbol"):
-                    symbols.add(position["future_symbol"])
-                if position.get("hedge_option_symbol"):
-                    symbols.add(position["hedge_option_symbol"])
+                leg_specs = [
+                    ("Sold option", position.get("symbol")),
+                    ("Futures", position.get("future_symbol")),
+                    ("Hedge option", position.get("hedge_option_symbol")),
+                ]
                 pnl_values = []
-                for symbol in symbols:
+                live_legs = []
+                for label, symbol in leg_specs:
+                    if not symbol:
+                        continue
                     delta_position = delta_positions.get(str(symbol))
                     if not delta_position or not int(float(delta_position.get("size", 0) or 0)):
                         continue
+                    size = int(float(delta_position.get("size", 0) or 0))
                     try:
-                        pnl_values.append(float(delta_position.get("unrealized_pnl", 0) or 0))
+                        leg_pnl = float(delta_position.get("unrealized_pnl", 0) or 0)
+                        pnl_values.append(leg_pnl)
                     except (TypeError, ValueError):
-                        continue
+                        leg_pnl = None
+                    live_legs.append({
+                        "label": label, "symbol": str(symbol),
+                        "side": "LONG" if size > 0 else "SHORT", "size": abs(size),
+                        "unrealized_pnl": leg_pnl,
+                    })
                 if pnl_values:
                     position["unrealized_pnl"] = sum(pnl_values)
+                position["hedge_legs"] = live_legs
+                hedge_filled_size = int(position.get("hedge_filled_size", 0))
+                if position.get("hedge_open"):
+                    position["hedge_status"] = "FILLED"
+                elif hedge_filled_size > 0:
+                    position["hedge_status"] = "PARTIAL"
         except Exception as exc:
             log.warning("Could not refresh live strategy P&L from Delta: %s", exc)
+            for position in positions:
+                position["hedge_status"] = "UNAVAILABLE"
 
     if API_KEY and API_SECRET:
         inr_balance, balance_error = get_inr_account_balance()
