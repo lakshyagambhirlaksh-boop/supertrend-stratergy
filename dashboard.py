@@ -236,7 +236,8 @@ async function refresh() {
       : 'EMA trend: waiting for the strategy to read completed candles.';
     if (d.positions_error) $('positions').innerHTML = `<p class="error">Could not read Delta positions: ${escapeHtml(d.positions_error)}</p>`;
     else {
-      const openPositions = d.positions.filter(p => Number(p.size) !== 0);
+      const openPositions = d.positions.filter(p => Number(p.size) !== 0 && p.phase !== 'entry_pending');
+      const pendingEntries = d.positions.filter(p => p.phase === 'entry_pending');
       $('positions').innerHTML = openPositions.length ? openPositions.map(p => {
       const pnlText = formatPnl(p.unrealized_pnl);
       const currentPriceText = p.mark_price == null ? 'Unavailable' : `${formatPrice(p.mark_price)} USD`;
@@ -244,9 +245,12 @@ async function refresh() {
       const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
       const closeColor = p.size > 0 ? 'close-long' : 'close-short';
-      const stopText = p.hedge_stop_price == null ? 'waiting' : `${formatPrice(p.hedge_stop_price)} trigger / ${formatPrice(p.hedge_limit_price)} limit`;
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.asset || p.symbol} &middot; SHORT ${p.direction === 'bullish' ? 'PUT' : 'CALL'} &middot; ${Math.abs(p.size)} lots</strong></div><div class="open-trade-details">Option: ${escapeHtml(p.symbol)}<br>Strike: ${formatPrice(p.strike)} USD<br>Entry premium: ${entryPriceText} USD<br>Current premium: ${currentPriceText} USD<br>80% decay target: ${riskTargetText} USD<br>Futures stop-limit: ${stopText}<br>Hedge: ${p.hedge_open ? 'OPEN &middot; held to expiry' : 'not filled'}<br>Futures hedge: ${p.future_symbol ? `${escapeHtml(p.future_side)} ${escapeHtml(p.future_symbol)}` : 'not open'}<br>Option hedge: ${escapeHtml(p.hedge_option_symbol || 'not open')}<br>Expiry: ${escapeHtml(p.expiry || 'unavailable')}<br>State: ${escapeHtml(p.phase || 'unknown')}</div></div>`;
-      }).join('') : '<p class="note">No open strategy trades.</p>';
+      const hedgeStopText = p.hedge_stop_price == null ? 'waiting for 10-second delay' : `${formatPrice(p.hedge_stop_price)} trigger / ${formatPrice(p.hedge_limit_price)} limit (${escapeHtml(p.hedge_stop_state || 'not placed')})`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.asset || p.symbol} &middot; SHORT ${p.direction === 'bullish' ? 'PUT' : 'CALL'} &middot; ${Math.abs(p.size)} lots</strong></div><div class="open-trade-details">Option: ${escapeHtml(p.symbol)}<br>Strike: ${formatPrice(p.strike)} USD<br>Entry premium: ${entryPriceText} USD<br>Current premium: ${currentPriceText} USD<br>80% decay target: ${riskTargetText} USD<br>Futures stop-limit: ${hedgeStopText}<br>Hedge: ${p.hedge_open ? 'OPEN &middot; held to expiry' : 'not filled'}<br>Futures hedge: ${p.future_symbol ? `${escapeHtml(p.future_side)} ${escapeHtml(p.future_symbol)}` : 'not open'}<br>Option hedge: ${escapeHtml(p.hedge_option_symbol || 'not open')}<br>Expiry: ${escapeHtml(p.expiry || 'unavailable')}<br>State: ${escapeHtml(p.phase || 'unknown')}</div></div>`;
+      }).join('') : '<p class="note">No confirmed open strategy trades.</p>';
+      if (pendingEntries.length) {
+        $('positions').innerHTML += pendingEntries.map(p => `<p class="note">${escapeHtml(p.asset || p.symbol)} entry order is pending; no filled position is confirmed yet.</p>`).join('');
+      }
     }
     $('apiConnection').textContent = d.api_error ? 'DISCONNECTED' : 'CONNECTED';
     $('apiConnection').className = `connection-value ${d.api_error ? 'error' : 'on'}`;
@@ -875,6 +879,7 @@ def build_status_snapshot() -> dict[str, Any]:
                 "hedge_option_symbol": (trade.get("hedge_option") or {}).get("symbol"),
                 "hedge_stop_price": trade.get("hedge_stop_price"),
                 "hedge_limit_price": trade.get("hedge_limit_price"),
+                "hedge_stop_state": (trade.get("hedge_stop_order") or {}).get("state"),
             })
     except FileNotFoundError:
         pass

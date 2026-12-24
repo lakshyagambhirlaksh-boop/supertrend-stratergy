@@ -88,6 +88,10 @@ with right:
         if trades:
             for asset, trade in trades.items():
                 option = trade.get("option") or {}
+                if trade.get("phase") == "entry_pending":
+                    st.warning(f"{asset}: entry order is pending; no filled position is confirmed yet.")
+                    continue
+                stop_order = trade.get("hedge_stop_order") or {}
                 st.markdown(f"**{asset} · SHORT {'PUT' if trade.get('direction') == 'bullish' else 'CALL'} · {trade.get('lots', 0)} lots**")
                 st.write(f"Option `{option.get('symbol', '—')}` · strike `{option.get('strike', '—')}` · entry premium `{trade.get('entry_premium', '—')}`")
                 st.write(f"80% decay target `{float(trade.get('entry_premium', 0)) * 0.2:.2f}` · futures stop `{trade.get('hedge_stop_price', 'waiting')} trigger / {trade.get('hedge_limit_price', 'waiting')} limit` · hedge `{ 'OPEN' if trade.get('hedge_open') else 'not filled' }` · expiry `{option.get('expiry', '—')}`")

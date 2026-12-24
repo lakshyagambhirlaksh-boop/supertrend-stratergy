@@ -264,8 +264,16 @@ def get_order(order_id: Any, product_id: int) -> dict[str, Any]:
     return request_api("GET", f"/v2/orders/{order_id}", {"product_id": product_id}, auth=True).get("result") or {}
 
 
+def order_product_id(order_info: dict[str, Any]) -> int:
+    product = order_info.get("product") or {}
+    product_id = order_info.get("product_id") or product.get("product_id") or product.get("id")
+    if product_id is None:
+        raise RuntimeError("Delta order response did not include its product ID.")
+    return int(product_id)
+
+
 def cancel(order_info: dict[str, Any]) -> None:
-    request_api("DELETE", "/v2/orders", body={"id": order_info["id"], "product_id": order_info["product"]["product_id"]}, auth=True)
+    request_api("DELETE", "/v2/orders", body={"id": order_info["id"], "product_id": order_product_id(order_info)}, auth=True)
 
 
 def place_market_order(product: dict[str, Any], side: str, size: int, tag: str,
@@ -358,9 +366,14 @@ def stop_filled_size(order_info: dict[str, Any]) -> int:
 
 def refresh_hedge_stop(trade: dict[str, Any]) -> int:
     stop = trade["hedge_stop_order"]
-    result = get_order(stop["id"], int(stop["product"]["product_id"]))
+    product_id = order_product_id(stop)
+    product = stop.get("product") or {}
+    product_symbol = product.get("symbol") or stop.get("product_symbol")
+    tick_size = product.get("tick_size", "0.01")
+    result = get_order(stop["id"], product_id)
     stop.update(result)
     stop["order_type"] = "stop_limit_order"
+    stop["product"] = {"product_id": product_id, "symbol": product_symbol, "tick_size": tick_size}
     trade["hedge_stop_order"] = stop
     trade["future_filled_size"] = max(int(trade.get("future_filled_size", 0)), stop_filled_size(stop))
     return int(trade["future_filled_size"])
@@ -417,7 +430,7 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                 try:
                     if str(stop.get("state", "")).lower() not in ("closed", "cancelled", "rejected", "expired"):
                         cancel(stop)
-                    stop.update(get_order(stop["id"], int(stop["product"]["product_id"])))
+                    stop.update(get_order(stop["id"], order_product_id(stop)))
                     stop["order_type"] = "stop_limit_order"
                     trade["future_filled_size"] = max(int(trade.get("future_filled_size", 0)), stop_filled_size(stop))
                     if trade["future_filled_size"] > 0:
@@ -460,7 +473,7 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
             if stop:
                 if str(stop.get("state", "")).lower() not in ("closed", "cancelled", "rejected", "expired"):
                     cancel(stop)
-                stop.update(get_order(stop["id"], int(stop["product"]["product_id"])))
+                stop.update(get_order(stop["id"], order_product_id(stop)))
                 stop["order_type"] = "stop_limit_order"
                 filled = max(int(trade.get("future_filled_size", 0)), stop_filled_size(stop))
                 option_filled = int(trade.get("option_hedge_filled_size", 0))
@@ -521,7 +534,7 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                 try:
                     cancel(trade["hedge_stop_order"])
                     refreshed = get_order(trade["hedge_stop_order"]["id"],
-                                          int(trade["hedge_stop_order"]["product"]["product_id"]))
+                                          order_product_id(trade["hedge_stop_order"]))
                     trade["hedge_stop_order"].update(refreshed)
                     trade["hedge_stop_order"]["order_type"] = "stop_limit_order"
                     trade["future_filled_size"] = max(int(trade.get("future_filled_size", 0)),
@@ -656,7 +669,7 @@ def main() -> None:
         try:
             if str(stop.get("state", "")).lower() not in ("closed", "cancelled", "rejected", "expired"):
                 cancel(stop)
-            stop.update(get_order(stop["id"], int(stop["product"]["product_id"])))
+            stop.update(get_order(stop["id"], order_product_id(stop)))
             stop["order_type"] = "stop_limit_order"
             filled = max(int(trade.get("future_filled_size", 0)), stop_filled_size(stop))
             option_filled = int(trade.get("option_hedge_filled_size", 0))
