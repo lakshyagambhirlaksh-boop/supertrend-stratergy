@@ -117,6 +117,7 @@ PAGE = r'''<!doctype html>
     .ema-table th { color:var(--muted); font-size:12px; font-weight:650; } .ema-value { font-weight:700; font-variant-numeric:tabular-nums; }
     .open-trade-head { display:flex; align-items:center; justify-content:space-between; gap:12px; } .open-trade-title { font-size:18px; font-weight:750; }
     .open-trade-details { margin-top:7px; color:var(--muted); font-size:15px; } .close-trade { color:#fff; padding:8px 14px; font-size:15px; }
+    .pnl-positive { color:#07804b; font-weight:700; } .pnl-negative { color:#d21f3c; font-weight:700; } .pnl-flat { color:var(--muted); font-weight:700; }
     .close-trade.close-long { background:#c62848; border-color:#c62848; } .close-trade.close-long:hover { background:#a51f3b; }
     .close-trade.close-short { background:#075d40; border-color:#075d40; } .close-trade.close-short:hover { background:#064b34; }
     .position-main { display:flex; flex-direction:column; gap:2px; } .risk-detail { color:var(--muted); font-size:14px; }
@@ -239,14 +240,11 @@ async function refresh() {
       const openPositions = d.positions.filter(p => Number(p.size) !== 0 && p.phase !== 'entry_pending');
       const pendingEntries = d.positions.filter(p => p.phase === 'entry_pending');
       $('positions').innerHTML = openPositions.length ? openPositions.map(p => {
-      const pnlText = formatPnl(p.unrealized_pnl);
-      const currentPriceText = p.mark_price == null ? 'Unavailable' : `${formatPrice(p.mark_price)} USD`;
-      const entryPriceText = p.entry_price == null ? 'Unavailable' : `${formatPrice(p.entry_price)} USD`;
       const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
-      const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
-      const closeColor = p.size > 0 ? 'close-long' : 'close-short';
-      const hedgeStopText = p.hedge_stop_price == null ? 'waiting for 10-second delay' : `${formatPrice(p.hedge_stop_price)} trigger / ${formatPrice(p.hedge_limit_price)} limit (${escapeHtml(p.hedge_stop_state || 'not placed')})`;
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.asset || p.symbol} &middot; SHORT ${p.direction === 'bullish' ? 'PUT' : 'CALL'} &middot; ${Math.abs(p.size)} lots</strong></div><div class="open-trade-details">Option: ${escapeHtml(p.symbol)}<br>Strike: ${formatPrice(p.strike)} USD<br>Entry premium: ${entryPriceText} USD<br>Current premium: ${currentPriceText} USD<br>80% decay target: ${riskTargetText} USD<br>Futures stop-limit: ${hedgeStopText}<br>Hedge: ${p.hedge_open ? 'OPEN &middot; held to expiry' : 'not filled'}<br>Futures hedge: ${p.future_symbol ? `${escapeHtml(p.future_side)} ${escapeHtml(p.future_symbol)}` : 'not open'}<br>Option hedge: ${escapeHtml(p.hedge_option_symbol || 'not open')}<br>Expiry: ${escapeHtml(p.expiry || 'unavailable')}<br>State: ${escapeHtml(p.phase || 'unknown')}</div></div>`;
+      const pnlValue = Number(p.unrealized_pnl);
+      const pnlText = Number.isFinite(pnlValue) ? formatPnl(pnlValue) : 'unavailable';
+      const pnlClass = !Number.isFinite(pnlValue) || pnlValue === 0 ? 'pnl-flat' : pnlValue > 0 ? 'pnl-positive' : 'pnl-negative';
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="open-trade-details">Strike: ${formatPrice(p.strike)} USD<br>Target: ${riskTargetText}<br>Running P&amp;L: <span class="${pnlClass}">${escapeHtml(pnlText)}</span></div></div>`;
       }).join('') : '<p class="note">No confirmed open strategy trades.</p>';
       if (pendingEntries.length) {
         $('positions').innerHTML += pendingEntries.map(p => `<p class="note">${escapeHtml(p.asset || p.symbol)} entry order is pending; no filled position is confirmed yet.</p>`).join('');
@@ -858,6 +856,7 @@ def build_status_snapshot() -> dict[str, Any]:
             last_error = None
 
     positions: list[dict[str, Any]] = []
+    live_position_ids: set[int] = set()
     trends: dict[str, Any] = {}
     positions_error = None if API_KEY and API_SECRET else "Add Delta API credentials to .env."
     try:
@@ -865,6 +864,10 @@ def build_status_snapshot() -> dict[str, Any]:
         trends = saved.get("trends") or {}
         for asset, trade in (saved.get("trades") or {}).items():
             option = trade.get("option") or {}
+            for product_id in (option.get("product_id"), (trade.get("future") or {}).get("product_id"),
+                               (trade.get("hedge_option") or {}).get("product_id")):
+                if product_id is not None:
+                    live_position_ids.add(int(product_id))
             positions.append({
                 "symbol": option.get("symbol", asset), "asset": asset,
                 "size": -int(trade.get("lots", 0)),
@@ -880,11 +883,35 @@ def build_status_snapshot() -> dict[str, Any]:
                 "hedge_stop_price": trade.get("hedge_stop_price"),
                 "hedge_limit_price": trade.get("hedge_limit_price"),
                 "hedge_stop_state": (trade.get("hedge_stop_order") or {}).get("state"),
+                "unrealized_pnl": None,
             })
     except FileNotFoundError:
         pass
     except (OSError, ValueError, TypeError) as exc:
         positions_error = f"Could not read saved strategy state: {exc}"
+
+    if API_KEY and API_SECRET and live_position_ids and not positions_error:
+        try:
+            delta_positions = get_margined_positions(sorted(live_position_ids))
+            for position in positions:
+                symbols = {position.get("symbol")}
+                if position.get("future_symbol"):
+                    symbols.add(position["future_symbol"])
+                if position.get("hedge_option_symbol"):
+                    symbols.add(position["hedge_option_symbol"])
+                pnl_values = []
+                for symbol in symbols:
+                    delta_position = delta_positions.get(str(symbol))
+                    if not delta_position or not int(float(delta_position.get("size", 0) or 0)):
+                        continue
+                    try:
+                        pnl_values.append(float(delta_position.get("unrealized_pnl", 0) or 0))
+                    except (TypeError, ValueError):
+                        continue
+                if pnl_values:
+                    position["unrealized_pnl"] = sum(pnl_values)
+        except Exception as exc:
+            log.warning("Could not refresh live strategy P&L from Delta: %s", exc)
 
     if API_KEY and API_SECRET:
         inr_balance, balance_error = get_inr_account_balance()
