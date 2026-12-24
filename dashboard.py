@@ -204,7 +204,7 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const r = await fetch('/api/status'); const d = await r.json();
+    const r = await fetch('/api/status', {cache:'no-store'}); const d = await r.json();
     const healthSuffix = d.bot_health === 'RETRYING' ? ' Â· RETRYING' : d.bot_health === 'RESTARTING' ? ' Â· RESTARTING' : d.bot_health === 'STOPPING' ? ' Â· STOPPING' : ` Â· ${d.timeframe}`;
     $('status').textContent = d.running ? `RUNNING${healthSuffix}` : 'STOPPED';
     $('status').className = `state ${d.running ? 'on' : 'off'}`;
@@ -254,9 +254,10 @@ async function refresh() {
             const legPnl = leg.unrealized_pnl == null ? 'unavailable' : formatPnl(leg.unrealized_pnl);
             const legValue = leg.unrealized_pnl == null ? NaN : Number(leg.unrealized_pnl);
             const legClass = !Number.isFinite(legValue) || legValue === 0 ? 'pnl-flat' : legValue > 0 ? 'pnl-positive' : 'pnl-negative';
-            return `${escapeHtml(leg.label)}: ${escapeHtml(leg.side)} ${escapeHtml(leg.size)} · ${escapeHtml(leg.symbol)} · <span class="${legClass}">${escapeHtml(legPnl)}</span>`;
+            const exitText = leg.exit_quote == null ? 'quote unavailable' : `${escapeHtml(leg.quote_side)} ${formatPrice(leg.exit_quote)}`;
+            return `${escapeHtml(leg.label)}: ${escapeHtml(leg.side)} ${escapeHtml(leg.size)} · ${escapeHtml(leg.symbol)} · exit ${exitText} · <span class="${legClass}">${escapeHtml(legPnl)}</span>`;
           }).join('<br>')}` : '';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="open-trade-details">Strike: ${strikeText}<br>Target: ${riskTargetText}<br>Running P&amp;L: <span class="${pnlClass}">${escapeHtml(pnlText)}</span><br>Hedge: ${escapeHtml(hedgeStatus)}${hedgeLegs}</div></div>`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="open-trade-details">Strike: ${strikeText}<br>Target: ${riskTargetText}<br>Running P&amp;L (bid/ask): <span class="${pnlClass}">${escapeHtml(pnlText)}</span><br>Hedge: ${escapeHtml(hedgeStatus)}${hedgeLegs}</div></div>`;
       }).join('') : '<p class="note">No confirmed open strategy trades.</p>';
       if (pendingEntries.length) {
         $('positions').innerHTML += pendingEntries.map(p => `<p class="note">${escapeHtml(p.asset || p.symbol)} entry order is pending; no filled position is confirmed yet.</p>`).join('');
@@ -433,7 +434,7 @@ $('selectAllSegments').addEventListener('change', () => {
   updateLotVisibility();
 });
 $("lotsPerSegment").addEventListener('input', () => { lotSizeDirty = true; updateLotSummary(); });
-refresh(); setInterval(refresh, 5000);
+refresh(); setInterval(refresh, 2000);
 </script>
 </body></html>'''
 
@@ -859,6 +860,40 @@ def get_margined_positions(product_ids: list[int]) -> dict[str, dict[str, Any]]:
     }
 
 
+def get_live_tickers(symbols: list[str]) -> dict[str, dict[str, Any]]:
+    """Read one live L1 ticker batch for the active strategy legs."""
+    clean_symbols = sorted({str(symbol) for symbol in symbols if symbol})
+    if not clean_symbols:
+        return {}
+    if len(clean_symbols) > 10:
+        raise ValueError("Delta ticker requests support at most ten symbols.")
+    data = signed_request("GET", "/v2/tickers/" + ",".join(clean_symbols))
+    result = data.get("result") or []
+    rows = [result] if isinstance(result, dict) else result
+    return {str(row.get("symbol")): row for row in rows if row.get("symbol")}
+
+
+def executable_leg_pnl(position: dict[str, Any], ticker: dict[str, Any]) -> tuple[float, float]:
+    """Estimate P&L at the executable top-of-book price: ask to close shorts, bid to close longs."""
+    size = int(float(position.get("size", 0) or 0))
+    if not size:
+        return 0.0, 0.0
+    product = position.get("product") or {}
+    if str(product.get("notional_type", "")).lower() != "vanilla":
+        raise ValueError("Executable P&L display currently supports USD-quoted vanilla contracts only.")
+    if product.get("contract_value") in (None, ""):
+        raise ValueError("Delta did not return the product contract value.")
+    contract_value = float(product["contract_value"])
+    entry_price = float(position.get("entry_price"))
+    quotes = ticker.get("quotes") or {}
+    quote_key = "best_ask" if size < 0 else "best_bid"
+    exit_price = quotes.get(quote_key)
+    if exit_price in (None, "", 0, "0"):
+        raise ValueError(f"Delta has no {quote_key.replace('_', ' ')} for {ticker.get('symbol', 'position')}.")
+    exit_price = float(exit_price)
+    return (exit_price - entry_price) * size * contract_value, exit_price
+
+
 @app.get("/")
 def index():
     return PAGE
@@ -903,6 +938,8 @@ def build_status_snapshot() -> dict[str, Any]:
                 "hedge_open": bool(trade.get("hedge_open")), "expiry": option.get("expiry"),
                 "hedge_filled_size": max(int(trade.get("future_filled_size", 0)),
                                           int(trade.get("option_hedge_filled_size", 0))),
+                "future_filled_size": int(trade.get("future_filled_size", 0)),
+                "option_hedge_filled_size": int(trade.get("option_hedge_filled_size", 0)),
                 "future_symbol": (trade.get("future") or {}).get("symbol"),
                 "future_side": trade.get("future_side"),
                 "hedge_option_symbol": (trade.get("hedge_option") or {}).get("symbol"),
@@ -921,33 +958,50 @@ def build_status_snapshot() -> dict[str, Any]:
     if API_KEY and API_SECRET and live_position_ids and not positions_error:
         try:
             delta_positions = get_margined_positions(sorted(live_position_ids))
+            leg_symbols = [symbol for position in positions for symbol in (
+                position.get("symbol"), position.get("future_symbol"),
+                position.get("hedge_option_symbol")) if symbol]
+            tickers = get_live_tickers(leg_symbols)
             for position in positions:
                 leg_specs = [
-                    ("Sold option", position.get("symbol")),
-                    ("Futures", position.get("future_symbol")),
-                    ("Hedge option", position.get("hedge_option_symbol")),
+                    ("Sold option", position.get("symbol"), position.get("phase") != "entry_pending"),
+                    ("Futures", position.get("future_symbol"), position.get("future_filled_size", 0) > 0),
+                    ("Hedge option", position.get("hedge_option_symbol"),
+                     position.get("option_hedge_filled_size", 0) > 0),
                 ]
                 pnl_values = []
                 live_legs = []
-                for label, symbol in leg_specs:
+                pnl_complete = True
+                for label, symbol, expected_open in leg_specs:
                     if not symbol:
                         continue
                     delta_position = delta_positions.get(str(symbol))
                     if not delta_position or not int(float(delta_position.get("size", 0) or 0)):
+                        if expected_open:
+                            pnl_complete = False
                         continue
                     size = int(float(delta_position.get("size", 0) or 0))
+                    ticker = tickers.get(str(symbol))
                     try:
-                        leg_pnl = float(delta_position.get("unrealized_pnl", 0) or 0)
+                        if not ticker:
+                            raise ValueError(f"No current ticker for {symbol}.")
+                        leg_pnl, exit_quote = executable_leg_pnl(delta_position, ticker)
                         pnl_values.append(leg_pnl)
-                    except (TypeError, ValueError):
+                    except (TypeError, ValueError) as exc:
                         leg_pnl = None
+                        exit_quote = None
+                        pnl_complete = False
+                        log.debug("Could not price %s P&L at bid/ask: %s", symbol, exc)
                     live_legs.append({
                         "label": label, "symbol": str(symbol),
                         "side": "LONG" if size > 0 else "SHORT", "size": abs(size),
-                        "unrealized_pnl": leg_pnl,
+                        "unrealized_pnl": leg_pnl, "exit_quote": exit_quote,
+                        "quote_side": "ASK" if size < 0 else "BID",
                     })
-                if pnl_values:
+                if pnl_values and pnl_complete:
                     position["unrealized_pnl"] = sum(pnl_values)
+                else:
+                    position["unrealized_pnl"] = None
                 position["hedge_legs"] = live_legs
                 hedge_filled_size = int(position.get("hedge_filled_size", 0))
                 if position.get("hedge_open"):
@@ -955,9 +1009,9 @@ def build_status_snapshot() -> dict[str, Any]:
                 elif hedge_filled_size > 0:
                     position["hedge_status"] = "PARTIAL"
         except Exception as exc:
-            log.warning("Could not refresh live strategy P&L from Delta: %s", exc)
+            log.warning("Could not refresh live bid/ask strategy P&L from Delta: %s", exc)
             for position in positions:
-                position["hedge_status"] = "UNAVAILABLE"
+                position["unrealized_pnl"] = None
 
     if API_KEY and API_SECRET:
         inr_balance, balance_error = get_inr_account_balance()

@@ -32,6 +32,8 @@ The dashboard's Start button is gated by `ENABLE_LIVE_TRADING=true`. Starting a 
 
 On the VPS, `deploy/supertrend-options-bot.service` runs the trading process separately from the dashboard. Start enables the service for reboot and starts it; Stop disables it and stops it. Systemd restarts an unexpected bot exit, while the bot's saved trade state is retained for recovery. This reduces interruption risk but cannot prevent downtime from VPS, network, or Delta outages.
 
+The dashboard polls every two seconds. Running P&L is estimated from Delta's current best ask to close short legs and best bid to close long legs, using each product's contract value. It is a top-of-book estimate before fees and may differ from a market fill if available depth changes.
+
 ## Streamlit
 
 `streamlit_app.py` provides a matching gold-styled view. Add `DELTA_API_KEY`, `DELTA_API_SECRET`, `DELTA_API_BASE`, and `ENABLE_LIVE_TRADING` to Streamlit app secrets if using it there.
