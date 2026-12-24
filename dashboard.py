@@ -174,7 +174,7 @@ PAGE = r'''<!doctype html>
     </section>
     <section class="card wide">
       <div class="label">Strategy rules</div>
-      <p class="note">Completed-candle EMA 9/21 trend: bullish sells an OTM put; bearish sells an OTM call. The nearest expiry is used, at least 1% OTM, with last premium above ETH $3 / BTC $100. Buy it back after 80% premium decay unless hedged. If the underlying reaches the strike trigger (ETH 10 points, BTC 100 points), open the opposite futures side and buy the opposite option at the same strike. After hedging, hold through expiry and close futures at 5:30 PM IST.</p>
+      <p class="note">Completed-candle EMA 9/21 trend: bullish sells an OTM put; bearish sells an OTM call. The nearest expiry is used, at least 1% OTM, with last premium above ETH $3 / BTC $100. Buy it back after 80% premium decay unless the futures hedge fills. Ten seconds after the option sale fills, place a GTC futures stop-limit with ETH trigger/limit $1 apart and BTC trigger/limit $10 apart. If the decay target hits first, cancel that stop and buy back the option. When the futures stop-limit fills, buy the same-strike opposite option at market. Hedged positions are held to expiry; futures are closed at 5:30 PM IST.</p>
     </section>
     <section class="card connection-card">
       <div class="connection-grid">
@@ -244,7 +244,8 @@ async function refresh() {
       const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
       const closeColor = p.size > 0 ? 'close-long' : 'close-short';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.asset || p.symbol} &middot; SHORT ${p.direction === 'bullish' ? 'PUT' : 'CALL'} &middot; ${Math.abs(p.size)} lots</strong></div><div class="open-trade-details">Option: ${escapeHtml(p.symbol)}<br>Strike: ${formatPrice(p.strike)} USD<br>Entry premium: ${entryPriceText} USD<br>Current premium: ${currentPriceText} USD<br>80% decay target: ${riskTargetText} USD<br>Hedge: ${p.hedge_open ? 'OPEN &middot; held to expiry' : 'not triggered'}<br>Futures hedge: ${p.future_symbol ? `${escapeHtml(p.future_side)} ${escapeHtml(p.future_symbol)}` : 'not open'}<br>Option hedge: ${escapeHtml(p.hedge_option_symbol || 'not open')}<br>Expiry: ${escapeHtml(p.expiry || 'unavailable')}<br>State: ${escapeHtml(p.phase || 'unknown')}</div></div>`;
+      const stopText = p.hedge_stop_price == null ? 'waiting' : `${formatPrice(p.hedge_stop_price)} trigger / ${formatPrice(p.hedge_limit_price)} limit`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.asset || p.symbol} &middot; SHORT ${p.direction === 'bullish' ? 'PUT' : 'CALL'} &middot; ${Math.abs(p.size)} lots</strong></div><div class="open-trade-details">Option: ${escapeHtml(p.symbol)}<br>Strike: ${formatPrice(p.strike)} USD<br>Entry premium: ${entryPriceText} USD<br>Current premium: ${currentPriceText} USD<br>80% decay target: ${riskTargetText} USD<br>Futures stop-limit: ${stopText}<br>Hedge: ${p.hedge_open ? 'OPEN &middot; held to expiry' : 'not filled'}<br>Futures hedge: ${p.future_symbol ? `${escapeHtml(p.future_side)} ${escapeHtml(p.future_symbol)}` : 'not open'}<br>Option hedge: ${escapeHtml(p.hedge_option_symbol || 'not open')}<br>Expiry: ${escapeHtml(p.expiry || 'unavailable')}<br>State: ${escapeHtml(p.phase || 'unknown')}</div></div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.api_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -360,7 +361,7 @@ async function startBot() {
   if (!Number.isInteger(lots) || lots < 1 || lots > 10000) { alert('Lots must be a whole number from 1 to 10000.'); return; }
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
-  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? Size: ${sizeText}. Bullish sells a put; bearish sells a call. It uses the nearest expiry, premium floor and 1% OTM filter. An 80% premium decay closes an unhedged short. At the strike trigger it opens opposite futures and buys the same-strike opposite option, then holds to expiry. All orders are submitted immediately as market orders; taker fees and slippage may apply.`)) return;
+  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? Size: ${sizeText}. Bullish sells a put; bearish sells a call. Ten seconds after the option sale fills, the bot places a GTC futures stop-limit (ETH trigger/limit gap $1; BTC gap $10). If the 80% decay target hits first, it cancels the stop and buys back the option. If the futures stop-limit fills, it buys the same-strike hedge option at market. Market orders can incur taker fees and slippage.`)) return;
   $('status').textContent = 'RUNNING Â· STARTING';
   $('status').className = 'state on';
   $('live').textContent = 'Starting the strategy and connecting to Deltaâ€¦';
@@ -872,6 +873,8 @@ def build_status_snapshot() -> dict[str, Any]:
                 "future_symbol": (trade.get("future") or {}).get("symbol"),
                 "future_side": trade.get("future_side"),
                 "hedge_option_symbol": (trade.get("hedge_option") or {}).get("symbol"),
+                "hedge_stop_price": trade.get("hedge_stop_price"),
+                "hedge_limit_price": trade.get("hedge_limit_price"),
             })
     except FileNotFoundError:
         pass

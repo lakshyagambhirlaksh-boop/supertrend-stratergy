@@ -9,7 +9,6 @@ import os
 import signal
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 import uuid
 from datetime import date, datetime, time as day_time, timedelta, timezone
 from pathlib import Path
@@ -243,6 +242,24 @@ def order(product: dict[str, Any], side: str, size: int, tag: str,
             "average_fill_price": result.get("average_fill_price")}
 
 
+def place_stop_limit_order(product: dict[str, Any], side: str, size: int, tag: str,
+                           stop_price: float, limit_price: float) -> dict[str, Any]:
+    """Place a GTC stop-limit order for the futures hedge leg."""
+    client_id = f"optbot-{tag}-{int(time.time())}-{uuid.uuid4().hex[:6]}"[:32]
+    body = {"product_id": product["product_id"], "size": int(size), "side": side,
+            "order_type": "limit_order", "stop_order_type": "stop_loss_order",
+            "stop_price": str(stop_price), "limit_price": str(limit_price),
+            "stop_trigger_method": "last_traded_price", "time_in_force": "gtc",
+            "reduce_only": False, "client_order_id": client_id}
+    data = request_api("POST", "/v2/orders", body=body, auth=True)
+    result = data.get("result") or {}
+    if not result.get("id"):
+        raise RuntimeError(f"Delta did not return a stop-limit order ID for {product['symbol']}.")
+    return {**result, "id": result["id"], "created_at": time.time(), "product": product,
+            "side": side, "size": int(size), "order_type": "stop_limit_order", "tag": tag,
+            "stop_price": str(stop_price), "limit_price": str(limit_price)}
+
+
 def get_order(order_id: Any, product_id: int) -> dict[str, Any]:
     return request_api("GET", f"/v2/orders/{order_id}", {"product_id": product_id}, auth=True).get("result") or {}
 
@@ -325,27 +342,40 @@ def option_hedge_product(asset: str, option_type: str, strike: float,
     return {"symbol": p["symbol"], "product_id": int(p["id"]), "tick_size": str(p.get("tick_size", "0.01"))}
 
 
-def hedge_trigger(asset: str, direction: str, strike: float, spot: float) -> bool:
+def stop_filled_size(order_info: dict[str, Any]) -> int:
+    """Read cumulative fills from a Delta order response without assuming state means filled."""
+    try:
+        requested = int(order_info.get("size", 0))
+        unfilled = order_info.get("unfilled_size")
+        if unfilled not in (None, ""):
+            return max(0, min(requested, requested - int(unfilled)))
+        if str(order_info.get("state", "")).lower() in ("closed", "filled", "completed"):
+            return requested
+    except (TypeError, ValueError):
+        pass
+    return 0
+
+
+def refresh_hedge_stop(trade: dict[str, Any]) -> int:
+    stop = trade["hedge_stop_order"]
+    result = get_order(stop["id"], int(stop["product"]["product_id"]))
+    stop.update(result)
+    stop["order_type"] = "stop_limit_order"
+    trade["hedge_stop_order"] = stop
+    trade["future_filled_size"] = max(int(trade.get("future_filled_size", 0)), stop_filled_size(stop))
+    return int(trade["future_filled_size"])
+
+
+def hedge_stop_prices(asset: str, direction: str, strike: float) -> tuple[str, float, float]:
+    """Return futures side, trigger, and limit. ETH gap is $1; BTC gap is $10."""
     distance = 10 if asset == "ETH" else 100
-    if direction == "bearish":  # short call: price rises to strike minus distance
-        return spot >= strike - distance
-    return spot <= strike + distance  # short put: mirrored trigger
-
-
-def execute_hedge_leg(asset: str, trade: dict[str, Any], product: dict[str, Any],
-                      side: str, tag: str, state: dict[str, Any], flag: str) -> int:
-    size_key = f"{flag}_size"
-    total_filled = int(trade.get(size_key, 0))
-    remaining = max(0, int(trade["lots"]) - total_filled)
-    if remaining == 0:
-        trade[flag] = True
-        return total_filled
-    execution = place_market_order(product, side, remaining, tag, state)
-    total_filled += int(execution["filled_size"])
-    trade[size_key] = total_filled
-    trade[flag] = total_filled >= int(trade["lots"])
-    save_state(state)
-    return total_filled
+    gap = 1 if asset == "ETH" else 10
+    if direction == "bearish":  # short call: buy futures if price rises toward strike
+        limit_price = strike - distance
+        return "buy", limit_price - gap, limit_price
+    # short put: sell futures if price falls toward strike
+    limit_price = strike + distance
+    return "sell", limit_price + gap, limit_price
 
 
 def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
@@ -382,6 +412,25 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                 save_state(state)
             return
         if trade.get("phase") == "target_pending":
+            stop = trade.get("hedge_stop_order")
+            if stop and not trade.get("hedge_stop_cancelled"):
+                try:
+                    if str(stop.get("state", "")).lower() not in ("closed", "cancelled", "rejected", "expired"):
+                        cancel(stop)
+                    stop.update(get_order(stop["id"], int(stop["product"]["product_id"])))
+                    stop["order_type"] = "stop_limit_order"
+                    trade["future_filled_size"] = max(int(trade.get("future_filled_size", 0)), stop_filled_size(stop))
+                    if trade["future_filled_size"] > 0:
+                        trade["phase"] = "short_open"
+                        save_state(state)
+                        return
+                    if str(stop.get("state", "")).lower() not in ("cancelled", "rejected", "expired"):
+                        return
+                    trade["hedge_stop_cancelled"] = True
+                    save_state(state)
+                except Exception:
+                    log.exception("Could not confirm %s stop cancellation before target close.", asset)
+                    return
             execution = place_market_order(trade["option"], "buy", int(trade["lots"]), f"target-{asset}", state)
             remaining = int(trade["lots"]) - int(execution["filled_size"])
             if remaining <= 0:
@@ -390,23 +439,6 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                 trade["lots"] = remaining
                 trade["phase"] = "short_open"
             save_state(state)
-            return
-        if trade.get("hedge_pending"):
-            future = trade["future"]
-            hedge_option = trade["hedge_option"]
-            future_side = trade["future_side"]
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                future_order = pool.submit(execute_hedge_leg, asset, trade, future, future_side, f"future-hedge-{asset}", state, "future_hedge_filled")
-                option_order = pool.submit(execute_hedge_leg, asset, trade, hedge_option, "buy", f"option-hedge-{asset}", state, "option_hedge_filled")
-                future_filled = future_order.result()
-                option_filled = option_order.result()
-            if future_filled >= int(trade["lots"]) and option_filled >= int(trade["lots"]):
-                trade["hedge_open"] = True
-                trade["hedge_pending"] = False
-                trade["phase"] = "hedged"
-                trade["hedge_time"] = datetime.now(IST).isoformat()
-                trade["future_lots"] = int(trade["lots"])
-                save_state(state)
             return
         if trade.get("hedge_open"):
             if datetime.now(IST) >= expiry:
@@ -424,35 +456,85 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                     save_state(state)
             return
         if datetime.now(IST) >= expiry:
+            stop = trade.get("hedge_stop_order")
+            if stop:
+                if str(stop.get("state", "")).lower() not in ("closed", "cancelled", "rejected", "expired"):
+                    cancel(stop)
+                stop.update(get_order(stop["id"], int(stop["product"]["product_id"])))
+                stop["order_type"] = "stop_limit_order"
+                filled = max(int(trade.get("future_filled_size", 0)), stop_filled_size(stop))
+                option_filled = int(trade.get("option_hedge_filled_size", 0))
+                if filled > option_filled and trade.get("hedge_option"):
+                    execution = place_market_order(trade["hedge_option"], "buy", filled - option_filled,
+                                                   f"option-hedge-{asset}", state)
+                    trade["option_hedge_filled_size"] = option_filled + int(execution["filled_size"])
+                if filled > 0:
+                    trade["future_filled_size"] = filled
+                    trade["future_lots"] = min(filled, int(trade["option_hedge_filled_size"]))
+                    trade["hedge_open"] = trade["future_lots"] > 0
+                    if trade["hedge_open"]:
+                        trade["phase"] = "hedged"
+                        save_state(state)
+                        return
             state["trades"].pop(asset, None)
             save_state(state)
             return
-        if hedge_trigger(asset, trade["direction"], float(trade["option"]["strike"]), spot):
-            future = future_product(asset)
-            opposite_type = "call_options" if trade["direction"] == "bullish" else "put_options"
-            hedge_option = option_hedge_product(asset, opposite_type, float(trade["option"]["strike"]), expiry)
-            future_side = "sell" if trade["direction"] == "bullish" else "buy"
-            # Persist the hedge intention before orders, so a restart cannot
-            # duplicate the hedge legs.
-            trade.update({"hedge_pending": True, "future": future, "future_side": future_side,
-                          "hedge_option": hedge_option, "hedge_option_type": opposite_type})
-            save_state(state)
-            with ThreadPoolExecutor(max_workers=2) as pool:
-                future_order = pool.submit(execute_hedge_leg, asset, trade, future, future_side, f"future-hedge-{asset}", state, "future_hedge_filled")
-                option_order = pool.submit(execute_hedge_leg, asset, trade, hedge_option, "buy", f"option-hedge-{asset}", state, "option_hedge_filled")
-                future_filled = future_order.result()
-                option_filled = option_order.result()
-            if future_filled >= int(trade["lots"]) and option_filled >= int(trade["lots"]):
-                trade["hedge_open"] = True
-                trade["hedge_pending"] = False
-                trade["phase"] = "hedged"
-                trade["hedge_time"] = datetime.now(IST).isoformat()
-                trade["future_lots"] = int(trade["lots"])
+        # Refresh the stop-limit hedge first. Buy the matching option only for
+        # futures contracts that Delta confirms as filled.
+        if trade.get("hedge_stop_order") and not trade.get("hedge_stop_cancelled"):
+            future_filled = refresh_hedge_stop(trade)
+            option_filled = int(trade.get("option_hedge_filled_size", 0))
+            if future_filled > option_filled:
+                hedge_option = trade["hedge_option"]
+                execution = place_market_order(hedge_option, "buy", future_filled - option_filled,
+                                               f"option-hedge-{asset}", state)
+                trade["option_hedge_filled_size"] = option_filled + int(execution["filled_size"])
                 save_state(state)
-            return
-        # The 80% decay target applies only before a futures hedge is open.
+            stop_state = str(trade["hedge_stop_order"].get("state", "")).lower()
+            if (future_filled >= int(trade["lots"]) and
+                    int(trade.get("option_hedge_filled_size", 0)) >= int(trade["lots"])):
+                trade.update({"hedge_open": True, "phase": "hedged",
+                              "hedge_time": trade.get("hedge_time") or datetime.now(IST).isoformat(),
+                              "future_lots": future_filled})
+                save_state(state)
+                return
+            if stop_state in ("cancelled", "rejected", "expired") and not trade.get("hedge_stop_cancelled"):
+                remaining_future = max(0, int(trade["lots"]) - future_filled)
+                if remaining_future:
+                    replacement = place_stop_limit_order(
+                        trade["future"], trade["future_side"], remaining_future,
+                        f"future-stop-{asset}", float(trade["hedge_stop_price"]),
+                        float(trade["hedge_limit_price"]))
+                    trade["hedge_stop_order"] = replacement
+                    trade["hedge_stop_placed_at"] = datetime.now(IST).isoformat()
+                    save_state(state)
+                    return
+            if future_filled > 0:
+                trade["phase"] = "hedge_filling" if stop_state in ("open", "pending") else "hedge_partial"
+                save_state(state)
+                return
+
+        # The 80% decay target applies only while no futures hedge has filled.
         last = ticks.get(trade["option"]["symbol"], {}).get("close")
         if last not in (None, "", 0, "0") and float(last) <= float(trade["entry_premium"]) * 0.2:
+            if trade.get("hedge_stop_order") and not trade.get("hedge_stop_cancelled"):
+                try:
+                    cancel(trade["hedge_stop_order"])
+                    refreshed = get_order(trade["hedge_stop_order"]["id"],
+                                          int(trade["hedge_stop_order"]["product"]["product_id"]))
+                    trade["hedge_stop_order"].update(refreshed)
+                    trade["hedge_stop_order"]["order_type"] = "stop_limit_order"
+                    trade["future_filled_size"] = max(int(trade.get("future_filled_size", 0)),
+                                                       stop_filled_size(trade["hedge_stop_order"]))
+                except Exception:
+                    log.exception("Could not confirm cancellation of %s hedge stop; target close is held for safety.", asset)
+                    return
+                if int(trade.get("future_filled_size", 0)) > 0:
+                    return
+                if str(trade["hedge_stop_order"].get("state", "")).lower() not in ("cancelled", "rejected", "expired"):
+                    return
+                trade["hedge_stop_cancelled"] = True
+                save_state(state)
             trade["phase"] = "target_pending"
             save_state(state)
             execution = place_market_order(trade["option"], "buy", int(trade["lots"]), f"target-{asset}", state)
@@ -463,6 +545,34 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                 trade["lots"] = remaining
                 trade["phase"] = "short_open"
             save_state(state)
+            return
+
+        # Submit the futures stop-limit 10 seconds after the short option is
+        # confirmed filled. The stop is held open until it fills or the target
+        # closes the short option.
+        if (not trade.get("hedge_stop_order") and not trade.get("hedge_stop_cancelled") and
+                trade.get("filled_at")):
+            filled_at = datetime.fromisoformat(trade["filled_at"])
+            if filled_at.tzinfo is None:
+                filled_at = filled_at.replace(tzinfo=IST)
+            if (datetime.now(IST) - filled_at).total_seconds() >= 10:
+                future = future_product(asset)
+                opposite_type = "call_options" if trade["direction"] == "bullish" else "put_options"
+                hedge_option = option_hedge_product(asset, opposite_type,
+                                                    float(trade["option"]["strike"]), expiry)
+                future_side, stop_price, limit_price = hedge_stop_prices(
+                    asset, trade["direction"], float(trade["option"]["strike"]))
+                trade.update({"future": future, "future_side": future_side,
+                              "hedge_option": hedge_option, "hedge_option_type": opposite_type,
+                              "hedge_stop_price": stop_price, "hedge_limit_price": limit_price,
+                              "phase": "hedge_stop_pending"})
+                save_state(state)
+                stop_order = place_stop_limit_order(future, future_side, int(trade["lots"]),
+                                                    f"future-stop-{asset}", stop_price, limit_price)
+                trade["hedge_stop_order"] = stop_order
+                trade["hedge_stop_placed_at"] = datetime.now(IST).isoformat()
+                trade["phase"] = "hedge_stop_pending"
+                save_state(state)
         return
 
     if frame is None:
@@ -536,6 +646,34 @@ def main() -> None:
             except Exception as exc:
                 log.warning("Could not cancel unresolved market IOC order %s while stopping: %s", pending.get("id"), exc)
             state.pop(key, None)
+    # A stopped bot must not leave an unmonitored futures stop that could open
+    # a hedge without its matching option leg. Cancel it and hedge any fill
+    # that raced with cancellation before leaving positions open.
+    for asset, trade in list((state.get("trades") or {}).items()):
+        stop = trade.get("hedge_stop_order")
+        if not stop or trade.get("hedge_open") or not LIVE:
+            continue
+        try:
+            if str(stop.get("state", "")).lower() not in ("closed", "cancelled", "rejected", "expired"):
+                cancel(stop)
+            stop.update(get_order(stop["id"], int(stop["product"]["product_id"])))
+            stop["order_type"] = "stop_limit_order"
+            filled = max(int(trade.get("future_filled_size", 0)), stop_filled_size(stop))
+            option_filled = int(trade.get("option_hedge_filled_size", 0))
+            if filled > option_filled and trade.get("hedge_option"):
+                execution = place_market_order(trade["hedge_option"], "buy", filled - option_filled,
+                                               f"option-hedge-{asset}", state)
+                trade["option_hedge_filled_size"] = option_filled + int(execution["filled_size"])
+            trade["future_filled_size"] = filled
+            if filled >= int(trade["lots"]) and int(trade.get("option_hedge_filled_size", 0)) >= int(trade["lots"]):
+                trade["hedge_open"] = True
+                trade["phase"] = "hedged"
+                trade["future_lots"] = filled
+            else:
+                trade["phase"] = "short_open"
+            save_state(state)
+        except Exception as exc:
+            log.exception("Could not cancel/settle %s hedge stop on shutdown: %s", asset, exc)
     save_state(state)
     status("STOPPED", "Stopped by dashboard; open positions are left as they are.")
 

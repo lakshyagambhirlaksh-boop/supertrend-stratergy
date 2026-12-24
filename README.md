@@ -8,10 +8,10 @@ The dashboard keeps the existing gold layout and controls BTC and ETH options wi
 - EMA 9 above EMA 21 is bullish: sell an OTM put. EMA 9 below EMA 21 is bearish: sell an OTM call.
 - Use the nearest live expiry. Strike must be at least 1% OTM. Select the farthest OTM strike whose last traded premium remains above $3 for ETH or $100 for BTC.
 - If the short option premium falls to 20% of its entry premium (80% decay), buy it back, unless a futures hedge has opened.
-- For a short call, when price reaches strike minus 10 points for ETH or 100 points for BTC, buy the matching futures quantity and buy the put at the same strike and expiry.
-- For a short put, when price reaches strike plus 10 points for ETH or 100 points for BTC, sell the matching futures quantity and buy the call at the same strike and expiry.
+- Ten seconds after the short option fill, place a GTC futures stop-limit. For a short call, the buy stop is one point below the hedge level for ETH and ten points below for BTC; the limit is the hedge level (strike minus 10 ETH points or 100 BTC points). For a short put, mirror those levels above strike and use a sell stop.
+- If the 80% premium-decay target hits before any futures fill, cancel the stop-limit and buy back the short option at market. If the futures stop-limit fills, buy the same-strike, same-expiry opposite option at market for the filled futures size.
 - Once hedged, ignore the premium target. Hold the options to the selected expiry and close the futures position at 5:30 PM India time.
-- Automated entries, hedges, targets, and expiry closes are submitted as immediate market IOC orders. There is no limit-order repricing loop. Market orders can incur taker fees and slippage; IOC orders can also fill partially when liquidity is limited.
+- Automated option entries, option hedges, targets, and expiry closes use immediate market IOC orders. The futures hedge entry is a stop-limit GTC order. A stop-limit can trigger and remain unfilled if price moves past its limit. Market orders can incur taker fees and slippage; IOC orders can also fill partially when liquidity is limited.
 
 The same lot count is used for the option and futures legs. Delta's contract sizes can differ by product, so verify the actual exposure and order sizes before enabling live trading.
 
