@@ -259,20 +259,20 @@ def run() -> None:
     st.set_page_config(page_title="Delta Breakout Strategy (748)", layout="wide")
     st.markdown("""
     <style>
-    .stApp { background: #e8eef5; color: #1d2a3a; }
-    [data-testid="stHeader"] { background: rgba(232,238,245,.92); }
+    .stApp { background: #e8c96f; color: #3d300e; }
+    [data-testid="stHeader"] { background: rgba(232,201,111,.92); }
     [data-testid="stSidebar"] { display: none; }
     .block-container { max-width: 1220px; padding-top: 2rem; }
-    [data-testid="stVerticalBlockBorderWrapper"] { background: #f8fbff;
-      border: 1px solid #cbd8e6; border-radius: 15px; padding: 18px; }
-    [data-testid="stMetric"] { background: #f8fbff; border: 0; padding: 4px; }
-    [data-testid="stMetricLabel"] { color: #53677d; }
-    [data-testid="stMetricValue"] { color: #1d2a3a; }
+    [data-testid="stVerticalBlockBorderWrapper"] { background: #fff8e5;
+      border: 1px solid #d6b858; border-radius: 15px; padding: 18px; }
+    [data-testid="stMetric"] { background: #fff8e5; border: 0; padding: 4px; }
+    [data-testid="stMetricLabel"] { color: #75602b; }
+    [data-testid="stMetricValue"] { color: #3d300e; }
     div.stButton > button { background: #008b69; color: white; border: 0; font-weight: 700; }
     div.stButton > button:hover { background: #007454; color: white; }
-    div.stButton > button:disabled { background: #9aaabd; color: white; }
-    .open-trade-title { font-size: 1.2rem; font-weight: 750; color: #1d2a3a; }
-    .open-trade-detail { font-size: 1.05rem; line-height: 1.6; color: #53677d; }
+    div.stButton > button:disabled { background: #c5b16f; color: white; }
+    .open-trade-title { font-size: 1.2rem; font-weight: 750; color: #3d300e; }
+    .open-trade-detail { font-size: 1.05rem; line-height: 1.6; color: #75602b; }
     </style>
     """, unsafe_allow_html=True)
 
@@ -290,13 +290,13 @@ def run() -> None:
             label, color = "DISCONNECTED", "#b64f66"
         else:
             label, color = "API ERROR", "#b64f66"
-            st.markdown(f"<div style='text-align:center;background:#f8fbff;border:1px solid #cbd8e6;border-radius:14px;padding:10px'><small>Delta API key</small><br><b style='color:{color}'>{label}</b></div>", unsafe_allow_html=True)
+            st.markdown(f"<div style='text-align:center;background:#fff8e5;border:1px solid #d6b858;border-radius:14px;padding:10px'><small>Delta API key</small><br><b style='color:{color}'>{label}</b></div>", unsafe_allow_html=True)
     delta_ip_note = (
         f"<span><b>Delta saw:</b> <code>{delta_ip}</code></span>"
         if delta_ip else ""
     )
     st.markdown(
-        "<div style='margin:5px 0 15px;background:#f8fbff;border:1px solid #cbd8e6;"
+        "<div style='margin:5px 0 15px;background:#fff8e5;border:1px solid #d6b858;"
         "border-radius:10px;padding:8px 12px;display:flex;flex-wrap:wrap;gap:8px 22px;"
         "align-items:center;font-size:.9rem'>"
         f"<b>Whitelist IPs</b><span>IPv4: <code>{public_ipv4}</code></span>"
