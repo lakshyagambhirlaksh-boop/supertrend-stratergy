@@ -1,8 +1,4 @@
-"""Delta BTC/ETH EMA option-selling strategy.
-
-The process is deliberately gated by ENABLE_LIVE_TRADING. It uses post-only
-orders only; an unfilled maker order remains pending after ten reprices.
-"""
+"""Delta BTC/ETH EMA option-selling strategy using immediate market orders."""
 from __future__ import annotations
 
 import hashlib
@@ -37,7 +33,6 @@ SYMBOLS = tuple(x.strip().upper() for x in os.getenv("TRADE_SYMBOLS", "BTC,ETH")
 LOTS = int(os.getenv("LOTS_PER_SEGMENT", "1"))
 STATE_PATH = Path(__file__).with_name(".options_ema_state.json")
 POLL = 2
-REPRICE_AT = (2, 4, 6, 8, 10)
 IST = ZoneInfo("Asia/Kolkata")
 STOP = False
 STATE_LOCK = threading.Lock()
@@ -232,34 +227,20 @@ def choose_contract(asset: str, direction: str, price: float,
             "expiry": expiry.isoformat(), "tick_size": str(product.get("tick_size", "0.01"))}
 
 
-def quote_price(product: dict[str, Any], side: str) -> str:
-    data = request_api("GET", f"/v2/tickers/{product['symbol']}")
-    q = (data.get("result") or {}).get("quotes") or {}
-    bid, ask = q.get("best_bid"), q.get("best_ask")
-    if bid is None or ask is None:
-        raise RuntimeError(f"No two-sided order book for {product['symbol']}.")
-    tick = float(product.get("tick_size", "0.01"))
-    # At the best bid, a limit buy/sell rests as maker unless the book changes;
-    # Delta's post_only flag provides the final protection against taking.
-    value = float(bid)
-    if side == "buy":
-        value = max(tick, value - tick)
-    return f"{value:.10f}".rstrip("0").rstrip(".")
-
-
 def order(product: dict[str, Any], side: str, size: int, tag: str,
           reduce_only: bool = False) -> dict[str, Any]:
-    limit = quote_price(product, side)
     body = {"product_id": product["product_id"], "size": int(size), "side": side,
-            "order_type": "limit_order", "limit_price": limit, "time_in_force": "gtc",
-            "post_only": True, "reduce_only": reduce_only,
+            "order_type": "market_order", "time_in_force": "ioc",
+            "reduce_only": reduce_only,
             "client_order_id": f"optbot-{tag}-{int(time.time())}-{uuid.uuid4().hex[:6]}"[:32]}
     data = request_api("POST", "/v2/orders", body=body, auth=True)
     result = data.get("result") or {}
     if not result.get("id"):
         raise RuntimeError(f"Delta did not return an order ID for {product['symbol']}.")
     return {"id": result.get("id"), "created_at": time.time(), "product": product,
-            "side": side, "size": size, "limit_price": limit, "attempts": 0, "tag": tag}
+            "side": side, "size": size, "order_type": "market_order", "tag": tag,
+            "state": result.get("state"), "unfilled_size": result.get("unfilled_size"),
+            "average_fill_price": result.get("average_fill_price")}
 
 
 def get_order(order_id: Any, product_id: int) -> dict[str, Any]:
@@ -270,53 +251,50 @@ def cancel(order_info: dict[str, Any]) -> None:
     request_api("DELETE", "/v2/orders", body={"id": order_info["id"], "product_id": order_info["product"]["product_id"]}, auth=True)
 
 
-def reprice(order_info: dict[str, Any]) -> None:
-    new_price = quote_price(order_info["product"], order_info["side"])
-    request_api("PUT", "/v2/orders", body={"id": order_info["id"],
-                 "product_id": order_info["product"]["product_id"], "size": order_info["size"],
-                 "limit_price": new_price, "post_only": True}, auth=True)
-    order_info["limit_price"] = new_price
-
-
-def maker_status(order_info: dict[str, Any]) -> str:
-    result = get_order(order_info["id"], order_info["product"]["product_id"])
-    remaining = result.get("unfilled_size")
-    if remaining not in (None, ""):
-        order_info["size"] = int(remaining)
-    return str(result.get("state", "open")).lower()
-
-
-def place_and_wait(product: dict[str, Any], side: str, size: int, tag: str,
-                   state: dict[str, Any]) -> bool:
-    """Place maker order and manage it until filled; never fall back to market."""
+def place_market_order(product: dict[str, Any], side: str, size: int, tag: str,
+                       state: dict[str, Any]) -> dict[str, Any]:
+    """Submit one immediate market IOC order; never post or reprice a limit."""
     key = f"pending_{tag}"
-    pending = state.get(key)
-    if not pending:
-        pending = order(product, side, size, tag,
-                        reduce_only=tag.startswith("target-") or tag.startswith("expiry-"))
-        state[key] = pending
+    result = state.get(key)
+    if result:
+        if result.get("order_type") != "market_order" or not result.get("id"):
+            raise RuntimeError(f"{tag} has an unresolved prior order; check Delta before another submission.")
+        order_result = get_order(result["id"], int(product["product_id"]))
+        result.update(order_result)
+    else:
+        result = order(product, side, size, tag,
+                       reduce_only=tag.startswith("target-") or tag.startswith("expiry-"))
+        state[key] = result
         save_state(state)
-    while not STOP:
-        status_value = maker_status(pending)
-        if status_value in ("closed", "filled", "completed"):
-            state.pop(key, None)
-            save_state(state)
-            return True
-        if status_value in ("cancelled", "rejected", "expired"):
-            state.pop(key, None)
-            save_state(state)
-            raise RuntimeError(f"{tag} maker order {status_value}; it will be retried.")
-        age = time.time() - float(pending.get("created_at", time.time()))
-        next_attempt = int(pending.get("attempts", 0))
-        if next_attempt < len(REPRICE_AT) and age >= REPRICE_AT[next_attempt]:
-            try:
-                reprice(pending)
-            except Exception as exc:
-                log.warning("Maker reprice %s/%d failed: %s", tag, next_attempt + 1, exc)
-            pending["attempts"] = next_attempt + 1
-            save_state(state)
-        time.sleep(POLL)
-    return False
+    order_state = str(result.get("state") or "").lower()
+    if order_state not in ("closed", "filled", "completed", "cancelled", "rejected", "expired"):
+        order_result = get_order(result["id"], int(product["product_id"]))
+        result.update(order_result)
+        result["order_type"] = "market_order"
+        state[key] = result
+        order_state = str(result.get("state") or "").lower()
+    if order_state not in ("closed", "filled", "completed", "cancelled", "rejected", "expired"):
+        save_state(state)
+        raise RuntimeError(f"{tag} market order status is {order_state or 'unknown'}; check Delta before retrying.")
+    state.pop(key, None)
+    save_state(state)
+    requested = int(size)
+    unfilled = result.get("unfilled_size")
+    try:
+        if unfilled not in (None, ""):
+            filled_size = max(0, requested - int(unfilled))
+        elif order_state in ("cancelled", "rejected", "expired"):
+            filled_size = 0
+        else:
+            filled_size = requested
+    except (TypeError, ValueError):
+        filled_size = requested
+    if filled_size <= 0:
+        raise RuntimeError(f"{tag} market IOC did not fill; no limit order was placed.")
+    if filled_size < requested:
+        log.warning("%s market IOC partially filled: %d of %d lots.", tag, filled_size, requested)
+    result["filled_size"] = filled_size
+    return result
 
 
 def future_product(asset: str) -> dict[str, Any]:
@@ -354,15 +332,20 @@ def hedge_trigger(asset: str, direction: str, strike: float, spot: float) -> boo
     return spot <= strike + distance  # short put: mirrored trigger
 
 
-def wait_for_hedge_leg(asset: str, trade: dict[str, Any], product: dict[str, Any],
-                       side: str, tag: str, state: dict[str, Any], flag: str) -> bool:
-    if trade.get(flag):
-        return True
-    filled = place_and_wait(product, side, int(trade["lots"]), tag, state)
-    if filled:
+def execute_hedge_leg(asset: str, trade: dict[str, Any], product: dict[str, Any],
+                      side: str, tag: str, state: dict[str, Any], flag: str) -> int:
+    size_key = f"{flag}_size"
+    total_filled = int(trade.get(size_key, 0))
+    remaining = max(0, int(trade["lots"]) - total_filled)
+    if remaining == 0:
         trade[flag] = True
-        save_state(state)
-    return filled
+        return total_filled
+    execution = place_market_order(product, side, remaining, tag, state)
+    total_filled += int(execution["filled_size"])
+    trade[size_key] = total_filled
+    trade[flag] = total_filled >= int(trade["lots"])
+    save_state(state)
+    return total_filled
 
 
 def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
@@ -388,40 +371,53 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
             save_state(state)
         expiry = datetime.fromisoformat(trade["option"]["expiry"])
         if trade.get("phase") == "entry_pending":
-            filled = place_and_wait(trade["option"], "sell", int(trade["lots"]), f"entry-{asset}", state)
-            if filled:
+            execution = place_market_order(trade["option"], "sell", int(trade["lots"]), f"entry-{asset}", state)
+            filled_size = int(execution["filled_size"])
+            if filled_size:
+                trade["lots"] = filled_size
+                if execution.get("average_fill_price") not in (None, ""):
+                    trade["entry_premium"] = float(execution["average_fill_price"])
                 trade["phase"] = "short_open"
                 trade["filled_at"] = datetime.now(IST).isoformat()
                 save_state(state)
             return
         if trade.get("phase") == "target_pending":
-            closed = place_and_wait(trade["option"], "buy", int(trade["lots"]), f"target-{asset}", state)
-            if closed:
+            execution = place_market_order(trade["option"], "buy", int(trade["lots"]), f"target-{asset}", state)
+            remaining = int(trade["lots"]) - int(execution["filled_size"])
+            if remaining <= 0:
                 state["trades"].pop(asset, None)
-                save_state(state)
+            else:
+                trade["lots"] = remaining
+                trade["phase"] = "short_open"
+            save_state(state)
             return
         if trade.get("hedge_pending"):
             future = trade["future"]
             hedge_option = trade["hedge_option"]
             future_side = trade["future_side"]
             with ThreadPoolExecutor(max_workers=2) as pool:
-                future_order = pool.submit(wait_for_hedge_leg, asset, trade, future, future_side, f"future-hedge-{asset}", state, "future_hedge_filled")
-                option_order = pool.submit(wait_for_hedge_leg, asset, trade, hedge_option, "buy", f"option-hedge-{asset}", state, "option_hedge_filled")
-                both_filled = future_order.result() and option_order.result()
-            if both_filled:
+                future_order = pool.submit(execute_hedge_leg, asset, trade, future, future_side, f"future-hedge-{asset}", state, "future_hedge_filled")
+                option_order = pool.submit(execute_hedge_leg, asset, trade, hedge_option, "buy", f"option-hedge-{asset}", state, "option_hedge_filled")
+                future_filled = future_order.result()
+                option_filled = option_order.result()
+            if future_filled >= int(trade["lots"]) and option_filled >= int(trade["lots"]):
                 trade["hedge_open"] = True
                 trade["hedge_pending"] = False
                 trade["phase"] = "hedged"
                 trade["hedge_time"] = datetime.now(IST).isoformat()
+                trade["future_lots"] = int(trade["lots"])
                 save_state(state)
             return
         if trade.get("hedge_open"):
             if datetime.now(IST) >= expiry:
                 if trade.get("future"):
                     p = trade["future"]
-                    await_close = place_and_wait(p, "sell" if trade["future_side"] == "buy" else "buy",
-                                                  int(trade["lots"]), f"expiry-{asset}", state)
-                    if await_close:
+                    future_lots = int(trade.get("future_lots", trade["lots"]))
+                    execution = place_market_order(p, "sell" if trade["future_side"] == "buy" else "buy",
+                                                   future_lots, f"expiry-{asset}", state)
+                    remaining = future_lots - int(execution["filled_size"])
+                    trade["future_lots"] = remaining
+                    if remaining <= 0:
                         trade["future"] = None
                 if not trade.get("future"):
                     state["trades"].pop(asset, None)
@@ -442,14 +438,16 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                           "hedge_option": hedge_option, "hedge_option_type": opposite_type})
             save_state(state)
             with ThreadPoolExecutor(max_workers=2) as pool:
-                future_order = pool.submit(wait_for_hedge_leg, asset, trade, future, future_side, f"future-hedge-{asset}", state, "future_hedge_filled")
-                option_order = pool.submit(wait_for_hedge_leg, asset, trade, hedge_option, "buy", f"option-hedge-{asset}", state, "option_hedge_filled")
-                both_filled = future_order.result() and option_order.result()
-            if both_filled:
+                future_order = pool.submit(execute_hedge_leg, asset, trade, future, future_side, f"future-hedge-{asset}", state, "future_hedge_filled")
+                option_order = pool.submit(execute_hedge_leg, asset, trade, hedge_option, "buy", f"option-hedge-{asset}", state, "option_hedge_filled")
+                future_filled = future_order.result()
+                option_filled = option_order.result()
+            if future_filled >= int(trade["lots"]) and option_filled >= int(trade["lots"]):
                 trade["hedge_open"] = True
                 trade["hedge_pending"] = False
                 trade["phase"] = "hedged"
                 trade["hedge_time"] = datetime.now(IST).isoformat()
+                trade["future_lots"] = int(trade["lots"])
                 save_state(state)
             return
         # The 80% decay target applies only before a futures hedge is open.
@@ -457,10 +455,14 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
         if last not in (None, "", 0, "0") and float(last) <= float(trade["entry_premium"]) * 0.2:
             trade["phase"] = "target_pending"
             save_state(state)
-            closed = place_and_wait(trade["option"], "buy", int(trade["lots"]), f"target-{asset}", state)
-            if closed:
+            execution = place_market_order(trade["option"], "buy", int(trade["lots"]), f"target-{asset}", state)
+            remaining = int(trade["lots"]) - int(execution["filled_size"])
+            if remaining <= 0:
                 state["trades"].pop(asset, None)
-                save_state(state)
+            else:
+                trade["lots"] = remaining
+                trade["phase"] = "short_open"
+            save_state(state)
         return
 
     if frame is None:
@@ -475,8 +477,12 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
         "created_at": datetime.now(IST).isoformat(),
     }
     save_state(state)
-    filled = place_and_wait(option, "sell", LOTS, f"entry-{asset}", state)
-    if filled:
+    execution = place_market_order(option, "sell", LOTS, f"entry-{asset}", state)
+    filled_size = int(execution["filled_size"])
+    if filled_size:
+        state["trades"][asset]["lots"] = filled_size
+        if execution.get("average_fill_price") not in (None, ""):
+            state["trades"][asset]["entry_premium"] = float(execution["average_fill_price"])
         state["trades"][asset]["phase"] = "short_open"
         state["trades"][asset]["filled_at"] = datetime.now(IST).isoformat()
         save_state(state)
@@ -528,7 +534,7 @@ def main() -> None:
             try:
                 cancel(pending)
             except Exception as exc:
-                log.warning("Could not cancel pending maker order %s while stopping: %s", pending.get("id"), exc)
+                log.warning("Could not cancel unresolved market IOC order %s while stopping: %s", pending.get("id"), exc)
             state.pop(key, None)
     save_state(state)
     status("STOPPED", "Stopped by dashboard; open positions are left as they are.")

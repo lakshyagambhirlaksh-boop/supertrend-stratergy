@@ -83,51 +83,6 @@ TRADE_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 inr_balance_lock = threading.Lock()
 inr_balance_cache: dict[str, Any] = {"checked_at": 0.0, "value": None, "error": None}
 INR_BALANCE_CACHE_SECONDS = 10
-MANUAL_CLOSE_REPRICE_SECONDS = 2
-MANUAL_CLOSE_REPRICE_LIMIT = 10
-manual_close_reprice_lock = threading.Lock()
-manual_close_reprice_state_path = ROOT / ".manual_close_reprice_state.json"
-
-
-def load_manual_close_reprice_state() -> dict[str, int]:
-    try:
-        saved = json.loads(manual_close_reprice_state_path.read_text(encoding="utf-8"))
-        return {str(key): max(0, int(value)) for key, value in saved.items()}
-    except (OSError, ValueError, TypeError, json.JSONDecodeError):
-        return {}
-
-
-manual_close_reprice_attempts = load_manual_close_reprice_state()
-
-
-def manage_manual_close_reprice(product_id: int, symbol: str, order: dict[str, Any]) -> int:
-    """Reprice a manual maker close every two seconds, at most ten times."""
-    order_id = str(order.get("id") or order.get("client_order_id") or "")
-    age = order_age_seconds(order)
-    if not order_id or age is None:
-        return 0
-    due_attempts = min(MANUAL_CLOSE_REPRICE_LIMIT, int(age // MANUAL_CLOSE_REPRICE_SECONDS))
-    with manual_close_reprice_lock:
-        completed = manual_close_reprice_attempts.get(order_id, 0)
-        if due_attempts > completed:
-            # One dashboard poll can catch up by more than one slot after a slow
-            # API response, while still enforcing the ten-attempt maximum.
-            try:
-                reprice_post_only_order(product_id, symbol, order)
-            except Exception as exc:
-                log.warning("Could not reprice manual maker close %s for %s: %s", order_id, symbol, exc)
-            manual_close_reprice_attempts[order_id] = due_attempts
-            # Keep this state across dashboard restarts so the ten attempts
-            # cannot silently reset while an order remains open.
-            try:
-                temporary = manual_close_reprice_state_path.with_suffix(".tmp")
-                temporary.write_text(json.dumps(manual_close_reprice_attempts), encoding="utf-8")
-                temporary.replace(manual_close_reprice_state_path)
-            except OSError as exc:
-                log.warning("Could not save manual close retry state: %s", exc)
-        return manual_close_reprice_attempts.get(order_id, 0)
-
-
 def get_dashboard_product_ids(symbols: tuple[str, ...]) -> dict[str, int]:
     """Resolve missing product IDs concurrently and cache them for dashboard refreshes."""
     with product_id_cache_lock:
@@ -283,17 +238,12 @@ async function refresh() {
     else {
       const openPositions = d.positions.filter(p => Number(p.size) !== 0);
       $('positions').innerHTML = openPositions.length ? openPositions.map(p => {
-      const pending = p.pending_order;
-      const pendingText = pending ? `<small class="pending-order">ORDER PENDING Â· ${escapeHtml(pending.side.toUpperCase())} ${pending.remaining_lots} lots @ ${formatPrice(pending.limit_price)}</small>` : '';
-      const manualClose = p.manual_close_order;
-      const manualCloseText = manualClose ? `<small class="pending-order">MAKER CLOSE Â· REPRICE ${manualClose.reprice_attempts}/10 Â· ${formatPrice(manualClose.limit_price)} USD</small>` : '';
       const pnlText = formatPnl(p.unrealized_pnl);
       const currentPriceText = p.mark_price == null ? 'Unavailable' : `${formatPrice(p.mark_price)} USD`;
       const entryPriceText = p.entry_price == null ? 'Unavailable' : `${formatPrice(p.entry_price)} USD`;
       const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
       const stopText = p.stop_loss === 'unavailable' ? 'unavailable' : p.stop_loss ? `${formatPrice(p.stop_loss)} USD` : 'Not set';
       const closeColor = p.size > 0 ? 'close-long' : 'close-short';
-      const closeLabel = manualClose ? 'Cancel maker close' : 'Close trade';
       return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${p.asset || p.symbol} &middot; SHORT ${p.direction === 'bullish' ? 'PUT' : 'CALL'} &middot; ${Math.abs(p.size)} lots</strong></div><div class="open-trade-details">Option: ${escapeHtml(p.symbol)}<br>Strike: ${formatPrice(p.strike)} USD<br>Entry premium: ${entryPriceText} USD<br>Current premium: ${currentPriceText} USD<br>80% decay target: ${riskTargetText} USD<br>Hedge: ${p.hedge_open ? 'OPEN &middot; held to expiry' : 'not triggered'}<br>Futures hedge: ${p.future_symbol ? `${escapeHtml(p.future_side)} ${escapeHtml(p.future_symbol)}` : 'not open'}<br>Option hedge: ${escapeHtml(p.hedge_option_symbol || 'not open')}<br>Expiry: ${escapeHtml(p.expiry || 'unavailable')}<br>State: ${escapeHtml(p.phase || 'unknown')}</div></div>`;
       }).join('') : '<p class="note">No open strategy trades.</p>';
     }
@@ -410,7 +360,7 @@ async function startBot() {
   if (!Number.isInteger(lots) || lots < 1 || lots > 10000) { alert('Lots must be a whole number from 1 to 10000.'); return; }
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
-  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? Size: ${sizeText}. Bullish sells a put; bearish sells a call. It uses the nearest expiry, premium floor and 1% OTM filter. An 80% premium decay closes an unhedged short. At the strike trigger it opens opposite futures and buys the same-strike opposite option, then holds to expiry. All orders are post-only maker limits and may remain unfilled.`)) return;
+  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? Size: ${sizeText}. Bullish sells a put; bearish sells a call. It uses the nearest expiry, premium floor and 1% OTM filter. An 80% premium decay closes an unhedged short. At the strike trigger it opens opposite futures and buys the same-strike opposite option, then holds to expiry. All orders are submitted immediately as market orders; taker fees and slippage may apply.`)) return;
   $('status').textContent = 'RUNNING Â· STARTING';
   $('status').className = 'state on';
   $('live').textContent = 'Starting the strategy and connecting to Deltaâ€¦';
@@ -432,28 +382,13 @@ async function stopBot() {
   if (!confirm('Stop the strategy and cancel its pending orders? Any open Delta positions will remain open.')) return;
   $('status').textContent = 'STOPPING';
   $('status').className = 'state on';
-  $('live').textContent = 'Stopping the strategy and cancelling pending bot orders. Open positions remain open.';
+  $('live').textContent = 'Stopping the strategy. Open positions remain open; accepted market orders execute immediately.';
   $('stop').disabled = true;
   try {
     const r = await fetch('/api/stop', {method:'POST'}); const d = await r.json();
     if (!r.ok) alert(d.error || 'Could not stop strategy.');
   } catch (e) { alert('Could not reach the local dashboard. Check that it is running, then refresh this page.'); }
   refresh();
-}
-async function closeTrade(symbol, hasMakerClose) {
-  const prompt = hasMakerClose
-    ? `Cancel the pending ${symbol} maker close order?`
-    : `Place a reduce-only post-only maker limit close for ${symbol}? It will be checked and repriced every 2 seconds up to 10 times, and will remain a maker order without switching to market.`;
-  if (!confirm(prompt)) return;
-  try {
-    const r = await fetch('/api/close-position', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({symbol})});
-    const d = await r.json();
-    if (!r.ok) { alert(d.error || 'Could not close position.'); return; }
-    alert(d.message || `${symbol} close order submitted.`);
-    refresh();
-  } catch (e) {
-    alert('Could not reach the dashboard to close this trade.');
-  }
 }
 async function rememberTimeframe() {
   await saveSettings();
@@ -647,14 +582,11 @@ def infer_trade_reason(symbol: str, event_epoch: float,
     instrument = symbol.removesuffix("USD").lower()
     fill_moment = datetime.fromtimestamp(event_epoch, TRADE_TIMEZONE)
     matches: list[tuple[float, str]] = []
-    maker_timeout_distance: float | None = None
     for clock, message in reason_events:
         if not message.lower().startswith(instrument + " "):
             continue
         lower_message = message.lower()
-        if "maker order timed out" in lower_message or "order placed after the 12-second maker timeout" in lower_message:
-            reason = None
-        elif "80% premium decay" in lower_message:
+        if "80% premium decay" in lower_message:
             reason = "80% option premium decay target"
         elif "ema 9/21" in lower_message:
             reason = "EMA 9/21 option entry"
@@ -667,16 +599,11 @@ def infer_trade_reason(symbol: str, event_epoch: float,
             day = (fill_moment + timedelta(days=day_offset)).date()
             event_moment = datetime.combine(day, event_time).replace(tzinfo=TRADE_TIMEZONE)
             distance = abs((event_moment - fill_moment).total_seconds())
-            if distance <= 90 and reason is not None:
+            if distance <= 90:
                 matches.append((distance, reason))
-            if distance <= 60 and reason is None:
-                maker_timeout_distance = distance if maker_timeout_distance is None else min(maker_timeout_distance, distance)
     if matches:
-        trigger_reason = min(matches, key=lambda item: item[0])[1]
-        if maker_timeout_distance is not None:
-            return f"{trigger_reason}; maker order timed out"
-        return trigger_reason
-    return "Maker order timed out" if maker_timeout_distance is not None else None
+        return min(matches, key=lambda item: item[0])[1]
+    return None
 
 
 def summarize_fills(
@@ -903,14 +830,6 @@ def get_margined_positions(product_ids: list[int]) -> dict[str, dict[str, Any]]:
         str(position.get("product_symbol")): position
         for position in data.get("result", [])
     }
-
-
-def get_open_orders(product_id: int) -> list[dict[str, Any]]:
-    data = signed_request("GET", "/v2/orders", {
-        "product_ids": product_id,
-        "states": "open,pending",
-    })
-    return data.get("result", [])
 
 
 @app.get("/")

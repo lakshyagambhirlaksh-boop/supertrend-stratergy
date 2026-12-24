@@ -69,7 +69,7 @@ with left:
                 st.rerun()
         running = st.session_state.options_bot is not None and st.session_state.options_bot.poll() is None
         st.markdown(f"**Status:** {'RUNNING' if running else 'STOPPED'}")
-        st.caption("All automated orders are post-only maker limits. After five two-second reprices, unfilled orders stay pending and never switch to market.")
+        st.caption("All automated entries, hedges, targets, and expiry closes are submitted immediately as market IOC orders. Taker fees and slippage may apply; low liquidity can cause partial fills.")
 
 with right:
     with st.container(border=True):
@@ -97,4 +97,4 @@ with right:
 with st.expander("Public IP and account connection"):
     st.write("Delta API credentials are read from the local `.env` file or Streamlit app secrets. Whitelist the runtime's public egress IP in Delta before enabling live orders.")
 
-st.caption("Stop cancels the bot's pending maker orders and leaves open positions as they are. Restart the strategy only after checking any open options/futures manually.")
+st.caption("Stop leaves open positions as they are. Market orders execute immediately when submitted. Restart only after checking any open options/futures manually.")

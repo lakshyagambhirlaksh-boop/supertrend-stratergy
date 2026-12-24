@@ -11,7 +11,7 @@ The dashboard keeps the existing gold layout and controls BTC and ETH options wi
 - For a short call, when price reaches strike minus 10 points for ETH or 100 points for BTC, buy the matching futures quantity and buy the put at the same strike and expiry.
 - For a short put, when price reaches strike plus 10 points for ETH or 100 points for BTC, sell the matching futures quantity and buy the call at the same strike and expiry.
 - Once hedged, ignore the premium target. Hold the options to the selected expiry and close the futures position at 5:30 PM India time.
-- Automated entries, hedges, and closes are post-only maker limits. They are repriced after 2, 4, 6, 8, and 10 seconds. Unfilled orders remain pending; the bot does not switch them to market.
+- Automated entries, hedges, targets, and expiry closes are submitted as immediate market IOC orders. There is no limit-order repricing loop. Market orders can incur taker fees and slippage; IOC orders can also fill partially when liquidity is limited.
 
 The same lot count is used for the option and futures legs. Delta's contract sizes can differ by product, so verify the actual exposure and order sizes before enabling live trading.
 
