@@ -119,6 +119,13 @@ PAGE = r'''<!doctype html>
     .ema-table th { color:var(--muted); font-size:12px; font-weight:650; } .ema-value { font-weight:700; font-variant-numeric:tabular-nums; }
     .open-trade-head { display:flex; align-items:center; justify-content:space-between; gap:12px; } .open-trade-title { font-size:18px; font-weight:750; }
     .open-trade-details { margin-top:7px; color:var(--muted); font-size:15px; } .close-trade { color:#fff; padding:8px 14px; font-size:15px; }
+    .trade-summary-grid { display:grid; grid-template-columns:minmax(125px,.7fr) minmax(0,1.5fr); gap:14px; margin-top:10px; align-items:start; }
+    .trade-hedge { padding:10px 12px; border:1px solid var(--line); border-radius:9px; background:#fff; }
+    .trade-hedge-label,.trade-field-label { color:var(--muted); font-size:12px; }
+    .trade-hedge-value { margin-top:3px; font-weight:750; }
+    .trade-right { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:8px 14px; }
+    .trade-field-value { font-weight:700; overflow-wrap:anywhere; }
+    .trade-legs { grid-column:1/-1; margin-top:4px; padding-top:9px; border-top:1px solid var(--line); color:var(--muted); font-size:13px; }
     .pnl-positive { color:#07804b; font-weight:700; } .pnl-negative { color:#d21f3c; font-weight:700; } .pnl-flat { color:var(--muted); font-weight:700; }
     .close-trade.close-long { background:#c62848; border-color:#c62848; } .close-trade.close-long:hover { background:#a51f3b; }
     .close-trade.close-short { background:#075d40; border-color:#075d40; } .close-trade.close-short:hover { background:#064b34; }
@@ -137,7 +144,7 @@ PAGE = r'''<!doctype html>
     .activity-table th,.activity-table td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
     .activity-table th { color:var(--muted); font-weight:650; }
     .activity-entry { color:#087a53; font-weight:700; } .activity-exit { color:#b12d4b; font-weight:700; }
-    @media(max-width:650px) { .grid { grid-template-columns:1fr; } .wide,.connection-card { grid-column:auto; } .connection-grid { grid-template-columns:1fr; } .topbar { align-items:flex-start; flex-direction:column; } .api-badge { text-align:left; } }
+    @media(max-width:650px) { .grid { grid-template-columns:1fr; } .wide,.connection-card { grid-column:auto; } .connection-grid { grid-template-columns:1fr; } .trade-summary-grid { grid-template-columns:1fr; } .trade-right { grid-template-columns:repeat(2,minmax(0,1fr)); } .topbar { align-items:flex-start; flex-direction:column; } .api-badge { text-align:left; } }
   </style>
 </head>
 <body><main>
@@ -245,19 +252,20 @@ async function refresh() {
       const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
       const strikeValue = Number(p.strike);
       const strikeText = `${p.direction === 'bullish' ? 'P' : 'C'} ${Number.isInteger(strikeValue) ? strikeValue.toFixed(0) : formatPrice(p.strike)} USD`;
+      const entryText = p.entry_price == null ? 'Unavailable' : `${formatPrice(p.entry_price)} USD`;
       const pnlValue = p.unrealized_pnl == null ? NaN : Number(p.unrealized_pnl);
       const pnlText = Number.isFinite(pnlValue) ? formatPnl(pnlValue) : 'unavailable';
       const pnlClass = !Number.isFinite(pnlValue) || pnlValue === 0 ? 'pnl-flat' : pnlValue > 0 ? 'pnl-positive' : 'pnl-negative';
       const hedgeStatus = p.hedge_status || 'NOT FILLED';
       const hedgeLegs = ['FILLED', 'PARTIAL'].includes(hedgeStatus) && (p.hedge_legs || []).length
-        ? `<br>Positions:<br>${p.hedge_legs.map(leg => {
+        ? `<div class="trade-legs"><strong>Hedge positions</strong><br>${p.hedge_legs.map(leg => {
             const legPnl = leg.unrealized_pnl == null ? 'unavailable' : formatPnl(leg.unrealized_pnl);
             const legValue = leg.unrealized_pnl == null ? NaN : Number(leg.unrealized_pnl);
             const legClass = !Number.isFinite(legValue) || legValue === 0 ? 'pnl-flat' : legValue > 0 ? 'pnl-positive' : 'pnl-negative';
             const exitText = leg.exit_quote == null ? 'quote unavailable' : `${escapeHtml(leg.quote_side)} ${formatPrice(leg.exit_quote)}`;
             return `${escapeHtml(leg.label)}: ${escapeHtml(leg.side)} ${escapeHtml(leg.size)} · ${escapeHtml(leg.symbol)} · exit ${exitText} · <span class="${legClass}">${escapeHtml(legPnl)}</span>`;
-          }).join('<br>')}` : '';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="open-trade-details">Strike: ${strikeText}<br>Target: ${riskTargetText}<br>Running P&amp;L (bid/ask): <span class="${pnlClass}">${escapeHtml(pnlText)}</span><br>Hedge: ${escapeHtml(hedgeStatus)}${hedgeLegs}</div></div>`;
+          }).join('<br>')}</div>` : '';
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="trade-summary-grid"><div class="trade-hedge"><div class="trade-hedge-label">Hedge</div><div class="trade-hedge-value">${escapeHtml(hedgeStatus)}</div></div><div class="trade-right"><div><div class="trade-field-label">Strike</div><div class="trade-field-value">${strikeText}</div></div><div><div class="trade-field-label">Entry price</div><div class="trade-field-value">${entryText}</div></div><div><div class="trade-field-label">Target</div><div class="trade-field-value">${riskTargetText}</div></div><div><div class="trade-field-label">Running P&amp;L (bid/ask)</div><div class="trade-field-value ${pnlClass}">${escapeHtml(pnlText)}</div></div></div>${hedgeLegs}</div></div>`;
       }).join('') : '<p class="note">No confirmed open strategy trades.</p>';
       if (pendingEntries.length) {
         $('positions').innerHTML += pendingEntries.map(p => `<p class="note">${escapeHtml(p.asset || p.symbol)} entry order is pending; no filled position is confirmed yet.</p>`).join('');
