@@ -153,7 +153,7 @@ PAGE = r'''<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Delta Breakout Strategy (748)</title>
   <style>
-    :root { color-scheme: light; --bg:#f7c8df; --panel:#fff4f9; --line:#e7a9c7; --muted:#79556a; --text:#321d2b; --green:#08784f; --red:#c62848; --blue:#315fba; }
+    :root { color-scheme: light; --bg:#e8eef5; --panel:#f8fbff; --line:#cbd8e6; --muted:#53677d; --text:#1d2a3a; --green:#08784f; --red:#c62848; --blue:#315fba; }
     * { box-sizing:border-box; } body { margin:0; font:15px/1.5 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--text); }
     main { width:min(980px,94vw); margin:42px auto; } h1 { margin:0; font-size:29px; } .sub { color:var(--muted); margin:5px 0 24px; }
     .topbar { display:flex; align-items:center; justify-content:space-between; gap:18px; }
@@ -161,7 +161,7 @@ PAGE = r'''<!doctype html>
     .api-badge .connection-value { font-size:15px; margin-top:0; }
     .grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:16px; } .card { background:var(--panel); border:1px solid var(--line); border-radius:14px; padding:20px; }
     .wide { grid-column:1/-1; } .label { color:var(--muted); font-size:13px; } .state { font-size:20px; font-weight:700; margin-top:5px; } .on { color:var(--green); } .off { color:var(--muted); } .error { color:var(--red); }
-    .positions-card { padding:14px 18px; } .positions-card .open-trade-card { margin-top:10px; padding:14px 16px; border:1px solid var(--line); border-radius:12px; background:#fff9fc; }
+    .positions-card { padding:14px 18px; } .positions-card .open-trade-card { margin-top:10px; padding:14px 16px; border:1px solid var(--line); border-radius:12px; background:#f1f6fc; }
     .ema-card { padding:14px 18px; } .ema-table { width:100%; border-collapse:collapse; margin-top:8px; font-size:14px; }
     .ema-table th,.ema-table td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
     .ema-table th { color:var(--muted); font-size:12px; font-weight:650; } .ema-value { font-weight:700; font-variant-numeric:tabular-nums; }
