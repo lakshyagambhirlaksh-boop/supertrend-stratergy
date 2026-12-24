@@ -133,7 +133,11 @@ def get_products_and_tickers(asset: str) -> tuple[list[dict[str, Any]], dict[str
             params["after"] = cursor
         data = request_api("GET", "/v2/products", params)
         batch = data.get("result") or []
-        products.extend(p for p in batch if str(p.get("underlying_asset_symbol", "")).upper() == asset)
+        products.extend(
+            p for p in batch
+            if str(p.get("underlying_asset_symbol") or
+                   (p.get("underlying_asset") or {}).get("symbol", "")).upper() == asset
+        )
         cursor = (data.get("meta") or {}).get("after")
         if not cursor or not batch:
             break
