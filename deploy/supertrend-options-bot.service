@@ -14,8 +14,8 @@ Restart=always
 RestartSec=5
 TimeoutStopSec=40
 KillSignal=SIGTERM
-StandardOutput=journal
-StandardError=journal
+StandardOutput=append:/root/supertrend-stratergy/strategy.log
+StandardError=append:/root/supertrend-stratergy/strategy.log
 
 [Install]
 WantedBy=multi-user.target
