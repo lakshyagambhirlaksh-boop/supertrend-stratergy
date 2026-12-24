@@ -30,6 +30,7 @@ API_BASE = os.getenv("DELTA_API_BASE", "https://api.india.delta.exchange").rstri
 API_KEY = os.getenv("DELTA_API_KEY", "").strip()
 API_SECRET = os.getenv("DELTA_API_SECRET", "").strip()
 LIVE = os.getenv("ENABLE_LIVE_TRADING", "false").lower() == "true"
+LIVE_TRADING = LIVE  # Dashboard compatibility name.
 TF_SECONDS = {"10m": 600, "15m": 900, "1h": 3600, "4h": 14400}
 TIMEFRAME = os.getenv("TIMEFRAME", "1h").lower()
 SYMBOLS = tuple(x.strip().upper() for x in os.getenv("TRADE_SYMBOLS", "BTC,ETH").split(",") if x.strip())
