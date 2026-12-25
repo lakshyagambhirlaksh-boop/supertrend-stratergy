@@ -11,7 +11,6 @@ import subprocess
 import sys
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation
 from itertools import combinations
@@ -78,8 +77,6 @@ selected_sizes = {
 last_error: str | None = None
 ip_cache: dict[str, Any] = {"address": None, "checked_at": 0.0, "error": None}
 ip_lock = threading.Lock()
-product_id_cache: dict[str, int] = {}
-product_id_cache_lock = threading.Lock()
 status_snapshot_lock = threading.Lock()
 status_snapshot: dict[str, Any] | None = None
 trade_activity_lock = threading.Lock()
@@ -89,19 +86,6 @@ TRADE_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 inr_balance_lock = threading.Lock()
 inr_balance_cache: dict[str, Any] = {"checked_at": 0.0, "value": None, "error": None}
 INR_BALANCE_CACHE_SECONDS = 10
-def get_dashboard_product_ids(symbols: tuple[str, ...]) -> dict[str, int]:
-    """Resolve missing product IDs concurrently and cache them for dashboard refreshes."""
-    with product_id_cache_lock:
-        missing = [symbol for symbol in symbols if symbol not in product_id_cache]
-    if missing:
-        with ThreadPoolExecutor(max_workers=min(6, len(missing))) as pool:
-            resolved = dict(zip(missing, pool.map(get_product_id, missing)))
-        with product_id_cache_lock:
-            product_id_cache.update(resolved)
-    with product_id_cache_lock:
-        return {symbol: product_id_cache[symbol] for symbol in symbols}
-
-
 PAGE = r'''<!doctype html>
 <html lang="en">
 <head>
@@ -730,6 +714,39 @@ def infer_trade_reason(symbol: str, event_epoch: float,
     return None
 
 
+def is_supported_history_fill(fill: dict[str, Any]) -> bool:
+    product = fill.get("product") or {}
+    underlying = str(
+        fill.get("underlying_asset_symbol")
+        or product.get("underlying_asset_symbol")
+        or (product.get("underlying_asset") or {}).get("symbol", "")
+    ).upper()
+    symbol = str(fill.get("product_symbol") or product.get("symbol") or "").upper()
+    if underlying in SUPPORTED_SYMBOLS:
+        return True
+    return any(
+        symbol.startswith((asset, f"{asset}-", f"C-{asset}-", f"P-{asset}-"))
+        for asset in SUPPORTED_SYMBOLS
+    )
+
+
+def fetch_delta_history(path: str, max_pages: int = 5) -> list[dict[str, Any]]:
+    """Read recent pages across all products, then filter BTC/ETH locally."""
+    rows: list[dict[str, Any]] = []
+    cursor: str | None = None
+    for _ in range(max_pages):
+        params: dict[str, Any] = {"page_size": 50}
+        if cursor:
+            params["after"] = cursor
+        payload = signed_request("GET", path, params)
+        rows.extend(payload.get("result") or [])
+        next_cursor = str((payload.get("meta") or {}).get("after") or "")
+        if not next_cursor or next_cursor == cursor:
+            break
+        cursor = next_cursor
+    return rows
+
+
 def summarize_fills(
     fills: list[dict[str, Any]], stop_order_ids: set[str] | None = None,
     order_reasons: dict[str, str] | None = None,
@@ -793,12 +810,17 @@ def summarize_fills(
         currency = str(fill.get("settling_asset_symbol") or "USD")
 
         def add_row(event: str, entry: Any, exit_price: Any, pnl: Any = None) -> None:
+            row_reason = reason
+            if event.startswith(("EXIT ", "SL HIT", "REVERSE: CLOSE")) and (
+                not row_reason or row_reason == "Reason not found in strategy log"
+            ):
+                row_reason = "Manual close on Delta"
             activity.append({
                 "time": event_time,
                 "sort_time": event_epoch,
                 "symbol": symbol,
                 "event": event,
-                "reason": reason,
+                "reason": row_reason,
                 "role": str(fill.get("role") or "unknown").lower(),
                 "entry_price": entry,
                 "exit_price": exit_price,
@@ -838,23 +860,20 @@ def summarize_fills(
     return sorted(activity, key=lambda row: row["sort_time"], reverse=True)[:15]
 
 
-def get_recent_trade_activity(product_ids: dict[str, int]) -> tuple[list[dict[str, Any]], str | None]:
-    """Fetch recent account fills on the configured segments, cached between polls."""
+def get_recent_trade_activity() -> tuple[list[dict[str, Any]], str | None]:
+    """Fetch account fills and order metadata, then retain BTC/ETH history."""
     now = time.monotonic()
     with trade_activity_lock:
         if now - trade_activity_cache["checked_at"] < TRADE_ACTIVITY_CACHE_SECONDS:
             return list(trade_activity_cache["rows"]), trade_activity_cache["error"]
     try:
-        params = {
-            "product_ids": ",".join(str(value) for value in product_ids.values()),
-            "page_size": 50,
-        }
-        payload = signed_request("GET", "/v2/fills", params)
+        fills = fetch_delta_history("/v2/fills")
+        fills = [fill for fill in fills if is_supported_history_fill(fill)]
         stop_order_ids: set[str] = set()
         order_reasons: dict[str, str] = {}
         try:
-            history = signed_request("GET", "/v2/orders/history", params)
-            for order in history.get("result", []):
+            history = fetch_delta_history("/v2/orders/history")
+            for order in history:
                 order_id = order.get("id")
                 if order_id is None:
                     continue
@@ -865,12 +884,20 @@ def get_recent_trade_activity(product_ids: dict[str, int]) -> tuple[list[dict[st
                 client_id = str(order.get("client_order_id", "")).lower()
                 if client_id.startswith("manualclose-"):
                     order_reasons[order_id] = "Manual dashboard close"
-                elif client_id.startswith("stbot-"):
-                    order_reasons[order_id] = "Reason not found in strategy log"
+                elif client_id.startswith("optbot-entry-"):
+                    order_reasons[order_id] = "EMA 9/21 option entry"
+                elif client_id.startswith("optbot-target-"):
+                    order_reasons[order_id] = "80% option premium decay target"
+                elif client_id.startswith("optbot-hedge-option-"):
+                    order_reasons[order_id] = "Futures hedge protection"
+                elif client_id.startswith("optbot-"):
+                    order_reasons[order_id] = "Automated strategy order"
+                elif bool(order.get("reduce_only")):
+                    order_reasons[order_id] = "Manual close on Delta"
         except Exception:
             log.exception("Could not read Delta order history to classify stop-loss fills")
         rows = summarize_fills(
-            payload.get("result", []), stop_order_ids, order_reasons,
+            fills, stop_order_ids, order_reasons,
             read_strategy_reason_events(),
         )
         error = None
@@ -1164,8 +1191,10 @@ def build_status_snapshot() -> dict[str, Any]:
                 position["unrealized_pnl"] = None
 
     if API_KEY and API_SECRET:
+        trade_activity, trade_activity_error = get_recent_trade_activity()
         inr_balance, balance_error = get_inr_account_balance()
     else:
+        trade_activity, trade_activity_error = [], "Add Delta API credentials to show recent trade history."
         inr_balance, balance_error = None, "Add Delta API credentials to .env to read the account balance."
     public_ip, public_ip_error = get_public_ip()
     return {
@@ -1177,7 +1206,7 @@ def build_status_snapshot() -> dict[str, Any]:
         "positions": positions, "positions_error": positions_error, "trends": trends,
         "public_ip": public_ip, "public_ip_error": public_ip_error, "api_error": balance_error,
         "inr_balance": inr_balance, "balance_error": balance_error,
-        "trade_activity": [], "trade_activity_error": None,
+        "trade_activity": trade_activity, "trade_activity_error": trade_activity_error,
         "last_error": last_error, "supported_timeframes": list(SUPPORTED_TIMEFRAMES),
     }
 
@@ -1215,7 +1244,7 @@ def status():
             "inr_balance": None,
             "balance_error": "Loading INR account balance from Deltaâ€¦" if API_KEY and API_SECRET else "Add Delta API credentials to .env to read the account balance.",
             "trade_activity": [],
-            "trade_activity_error": "Loading recent fills from Deltaâ€¦" if API_KEY and API_SECRET else "Add Delta API credentials to .env to show positions.",
+            "trade_activity_error": "Loading recent fills from Deltaâ€¦" if API_KEY and API_SECRET else "Add Delta API credentials to show recent trade history.",
             "last_error": last_error,
             "supported_timeframes": list(SUPPORTED_TIMEFRAMES),
             "trends": {},
