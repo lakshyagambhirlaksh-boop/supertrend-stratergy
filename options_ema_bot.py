@@ -577,6 +577,31 @@ def close_hedged_trade_for_payoff_loss(asset: str, trade: dict[str, Any], state:
 
 
 def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
+    state.setdefault("carry_hedges", [])
+    state.setdefault("last_entry_dates", {})
+    now = datetime.now(IST)
+    carry_hedges = state["carry_hedges"]
+    retained = []
+    for carry in carry_hedges:
+        if carry.get("asset") != asset:
+            retained.append(carry)
+            continue
+        expiry_raw = (carry.get("option") or {}).get("expiry")
+        try:
+            carry_expiry = datetime.fromisoformat(expiry_raw)
+            if carry_expiry.tzinfo is None:
+                carry_expiry = carry_expiry.replace(tzinfo=IST)
+        except (TypeError, ValueError):
+            retained.append(carry)
+            continue
+        if now < carry_expiry:
+            retained.append(carry)
+        else:
+            status("OK", f"{asset}: carried next-expiry hedge reached expiry and was removed from tracking.")
+    if len(retained) != len(carry_hedges):
+        state["carry_hedges"] = retained
+        save_state(state)
+
     trade = state.get("trades", {}).get(asset)
     try:
         frame = candles(asset, timeframe)
@@ -594,23 +619,31 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
     spot = current_price(asset, ticks)
     if trade:
         if trade.get("phase") == "closed_externally":
-            if frame is None:
+            now = datetime.now(IST)
+            after_expiry_open = (now.hour, now.minute) >= (17, 31)
+            if frame is None and not after_expiry_open:
                 return
-            current_direction = "bullish" if float(frame.iloc[-1].ema9) > float(frame.iloc[-1].ema21) else "bearish"
-            if current_direction == trade.get("direction"):
-                return
+            if not after_expiry_open and frame is not None:
+                current_direction = "bullish" if float(frame.iloc[-1].ema9) > float(frame.iloc[-1].ema21) else "bearish"
+                if current_direction == trade.get("direction"):
+                    return
             state.setdefault("trades", {}).pop(asset, None)
             save_state(state)
-            trade = None
+            return
     if trade:
         if trade.get("phase") == "hedge_only":
-            hedge_expiry = datetime.fromisoformat(trade["hedge_option"]["expiry"])
-            if hedge_expiry.tzinfo is None:
-                hedge_expiry = hedge_expiry.replace(tzinfo=IST)
-            if datetime.now(IST) >= hedge_expiry:
-                state.setdefault("trades", {}).pop(asset, None)
-                save_state(state)
-                status("OK", f"{asset}: next-expiry hedge option reached expiry; dashboard trade cycle complete.")
+            hedge_option = trade.get("hedge_option") or {}
+            hedge_size = int(trade.get("option_hedge_filled_size", 0))
+            if hedge_option and hedge_size > 0:
+                existing = {str((item.get("option") or {}).get("symbol")) for item in state["carry_hedges"]}
+                if str(hedge_option.get("symbol")) not in existing:
+                    state["carry_hedges"].append({
+                        "asset": asset, "option": hedge_option, "lots": hedge_size,
+                        "entry_price": trade.get("hedge_option_entry_price"),
+                        "carried_at": trade.get("short_option_settled_at") or now.isoformat(),
+                    })
+            state.setdefault("trades", {}).pop(asset, None)
+            save_state(state)
             return
         latest_premium = ticks.get(trade["option"]["symbol"], {}).get("close")
         if latest_premium not in (None, "", 0, "0"):
@@ -700,9 +733,15 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                     if remaining <= 0:
                         trade["future"] = None
                 if not trade.get("future"):
-                    trade["phase"] = "hedge_only"
-                    trade["hedge_open"] = False
-                    trade["short_option_settled_at"] = datetime.now(IST).isoformat()
+                    hedge_option = trade.get("hedge_option") or {}
+                    hedge_size = int(trade.get("option_hedge_filled_size", 0))
+                    if hedge_option and hedge_size > 0:
+                        state["carry_hedges"].append({
+                            "asset": asset, "option": hedge_option, "lots": hedge_size,
+                            "entry_price": trade.get("hedge_option_entry_price"),
+                            "carried_at": datetime.now(IST).isoformat(),
+                        })
+                    state.setdefault("trades", {}).pop(asset, None)
                     save_state(state)
             return
         if datetime.now(IST) >= expiry:
@@ -739,6 +778,8 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                 execution = place_market_order(hedge_option, "buy", future_filled - option_filled,
                                                f"option-hedge-{asset}", state)
                 trade["option_hedge_filled_size"] = option_filled + int(execution["filled_size"])
+                if execution.get("average_fill_price") not in (None, ""):
+                    trade["hedge_option_entry_price"] = float(execution["average_fill_price"])
                 save_state(state)
             stop_state = str(trade["hedge_stop_order"].get("state", "")).lower()
             if (future_filled >= int(trade["lots"]) and
@@ -827,6 +868,13 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
 
     if frame is None:
         raise RuntimeError(f"Could not read completed {timeframe} EMA candles for {asset}.")
+    now = datetime.now(IST)
+    if (now.hour, now.minute) < (17, 31):
+        status("OK", f"{asset}: waiting for the scheduled 5:31 PM IST expiry-cycle entry.")
+        return
+    if state["last_entry_dates"].get(asset) == now.date().isoformat():
+        status("OK", f"{asset}: today’s 5:31 PM IST entry has already been submitted.")
+        return
     latest = frame.iloc[-1]
     direction = "bullish" if float(latest.ema9) > float(latest.ema21) else "bearish"
     manual_strike = selected_strike(asset, direction)
@@ -837,6 +885,7 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
         "entry_premium": option["last_premium"], "phase": "entry_pending",
         "created_at": datetime.now(IST).isoformat(),
     }
+    state["last_entry_dates"][asset] = now.date().isoformat()
     save_state(state)
     execution = place_market_order(option, "sell", LOTS, f"entry-{asset}", state)
     filled_size = int(execution["filled_size"])
