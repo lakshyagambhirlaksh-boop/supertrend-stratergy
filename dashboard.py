@@ -167,9 +167,9 @@ PAGE = r'''<!doctype html>
         <button id="submitSegments" onclick="submitSegments()">Submit segments</button>
         <div class="strike-selection">
           <div class="label">Manual option strike selection (OTM only)</div>
-          <div class="strike-selection-row"><strong>BTC</strong><select id="BTC-hedge-expiry" aria-label="BTC next hedge expiry" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')" onchange="changeHedgeExpiry('BTC')"><option value="AUTO">Next available hedge expiry</option></select><select id="BTC-strike" aria-label="BTC manual OTM option strike or automatic" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')"><option value="AUTO">Automatic selection</option></select><button id="BTC-save-strike" onclick="saveStrikeSelection('BTC')">Save BTC</button></div>
-          <div class="strike-selection-row"><strong>ETH</strong><select id="ETH-hedge-expiry" aria-label="ETH next hedge expiry" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')" onchange="changeHedgeExpiry('ETH')"><option value="AUTO">Next available hedge expiry</option></select><select id="ETH-strike" aria-label="ETH manual OTM option strike or automatic" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')"><option value="AUTO">Automatic selection</option></select><button id="ETH-save-strike" onclick="saveStrikeSelection('ETH')">Save ETH</button></div>
-          <p id="strikeSelectionSummary" class="note">Choose the hedge expiry, then one OTM put/call strike or Automatic for each coin.</p>
+          <div class="strike-selection-row"><strong>BTC</strong><select id="BTC-sale-expiry" aria-label="BTC option sale expiry" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')" onchange="changeSaleExpiry('BTC')"><option value="AUTO">Nearest available sale expiry</option></select><select id="BTC-strike" aria-label="BTC manual OTM option strike or automatic" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')"><option value="AUTO">Automatic selection</option></select><button id="BTC-save-strike" onclick="saveStrikeSelection('BTC')">Save BTC</button></div>
+          <div class="strike-selection-row"><strong>ETH</strong><select id="ETH-sale-expiry" aria-label="ETH option sale expiry" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')" onchange="changeSaleExpiry('ETH')"><option value="AUTO">Nearest available sale expiry</option></select><select id="ETH-strike" aria-label="ETH manual OTM option strike or automatic" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')"><option value="AUTO">Automatic selection</option></select><button id="ETH-save-strike" onclick="saveStrikeSelection('ETH')">Save ETH</button></div>
+          <p id="strikeSelectionSummary" class="note">Choose the option expiry to sell, then one OTM put/call strike or Automatic for each coin.</p>
         </div>
         <p id="segmentSummary" class="note"></p>
         <div id="trendStatus" class="trend-status"><div class="trend-badge trend-neutral"><strong>EMA trend</strong><span>Waiting for completed Delta candles.</span></div></div>
@@ -320,10 +320,10 @@ function selectedSymbols() {
     document.querySelector(`.segment-check[value="${symbol}"]`).checked);
 }
 function strikeSelectId(asset) { return `${asset}-strike`; }
-function hedgeExpirySelectId(asset) { return `${asset}-hedge-expiry`; }
-function setHedgeExpiryOptions(asset, expiries, selected) {
-  const select = $(hedgeExpirySelectId(asset));
-  select.replaceChildren(new Option('Next available hedge expiry', 'AUTO'));
+function saleExpirySelectId(asset) { return `${asset}-sale-expiry`; }
+function setSaleExpiryOptions(asset, expiries, selected) {
+  const select = $(saleExpirySelectId(asset));
+  select.replaceChildren(new Option('Nearest available sale expiry', 'AUTO'));
   for (const expiry of expiries) {
     const label = new Date(`${expiry}T00:00:00Z`).toLocaleDateString('en-IN', {day:'2-digit', month:'short', year:'numeric', timeZone:'UTC'});
     select.add(new Option(label, expiry));
@@ -352,19 +352,19 @@ async function loadOtmStrikes(asset, requestedExpiry = null) {
   $('strikeSelectionSummary').className = 'note';
   $('strikeSelectionSummary').textContent = `Loading live ${asset} OTM strikesâ€¦`;
   try {
-    const expiryParam = requestedExpiry == null ? '' : `&hedge_expiry=${encodeURIComponent(requestedExpiry)}`;
+    const expiryParam = requestedExpiry == null ? '' : `&sale_expiry=${encodeURIComponent(requestedExpiry)}`;
     const r = await fetch(`/api/otm-strikes?asset=${encodeURIComponent(asset)}${expiryParam}`, {cache:'no-store'});
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || `Could not load ${asset} strikes.`);
-    const expiryChoice = requestedExpiry == null ? (d.selection?.hedge_expiry || 'AUTO') : requestedExpiry;
-    setHedgeExpiryOptions(asset, d.hedge_expiries || [], expiryChoice);
+    const expiryChoice = requestedExpiry == null ? (d.selection?.sale_expiry || 'AUTO') : requestedExpiry;
+    setSaleExpiryOptions(asset, d.sale_expiries || [], expiryChoice);
     const saved = d.selection || {};
     const savedValue = saved.kind && saved.kind !== 'auto' && saved.strike != null
       ? `${saved.kind}:${saved.strike}` : 'AUTO';
     const selected = select.value !== 'AUTO' ? select.value : (select.dataset.saved || savedValue);
     setStrikeOptions(asset, d.puts || [], d.calls || [], selected);
     strikeChoicesLoaded[asset] = true;
-    $('strikeSelectionSummary').textContent = `${asset}: sale expiry ${d.expiry} · hedge expiry ${d.hedge_expiry}. Put and call choices share the selected hedge expiry.`;
+    $('strikeSelectionSummary').textContent = `${asset}: selected sale expiry ${d.sale_expiry}. Listed strikes also have the required same-strike option in the following expiry.`;
     return true;
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
@@ -379,10 +379,10 @@ async function ensureOtmStrikes(asset) {
   }
   return await strikeLoadPromises[asset];
 }
-async function changeHedgeExpiry(asset) {
+async function changeSaleExpiry(asset) {
   if (strikeLoadPromises[asset]) await strikeLoadPromises[asset];
   strikeChoicesLoaded[asset] = false;
-  const expiry = $(hedgeExpirySelectId(asset)).value;
+  const expiry = $(saleExpirySelectId(asset)).value;
   strikeLoadPromises[asset] = loadOtmStrikes(asset, expiry).finally(() => { strikeLoadPromises[asset] = null; });
   await strikeLoadPromises[asset];
 }
@@ -395,7 +395,7 @@ async function loadSavedStrikeSelections() {
       const selection = d.selection?.[asset] || {};
       $(strikeSelectId(asset)).dataset.saved = selection.kind && selection.kind !== 'auto' && selection.strike != null
         ? `${selection.kind}:${selection.strike}` : 'AUTO';
-      $(hedgeExpirySelectId(asset)).dataset.saved = selection.hedge_expiry || 'AUTO';
+      $(saleExpirySelectId(asset)).dataset.saved = selection.sale_expiry || 'AUTO';
     }
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
@@ -416,18 +416,18 @@ async function saveStrikeSelection(asset) {
   const selection = {
     kind,
     strike: strike == null ? null : Number(strike),
-    hedge_expiry: $(hedgeExpirySelectId(asset)).value === 'AUTO' ? null : $(hedgeExpirySelectId(asset)).value,
+    sale_expiry: $(saleExpirySelectId(asset)).value === 'AUTO' ? null : $(saleExpirySelectId(asset)).value,
   };
   try {
     const r = await fetch('/api/strike-selection', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset, ...selection})});
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || `Could not save ${asset} strike selection.`);
     $(strikeSelectId(asset)).dataset.saved = raw;
-    $(hedgeExpirySelectId(asset)).dataset.saved = selection.hedge_expiry || 'AUTO';
+    $(saleExpirySelectId(asset)).dataset.saved = selection.sale_expiry || 'AUTO';
     const detail = selection.kind === 'auto'
       ? 'Automatic selection.'
       : `${selection.kind === 'put' ? 'Bullish put' : 'Bearish call'}: ${formatPrice(selection.strike)} USD.`;
-    $('strikeSelectionSummary').textContent = `${asset} saved for the next entry. Hedge expiry: ${selection.hedge_expiry || 'next available'}. ${detail} The manual option applies only when its type matches the EMA direction; the hedge keeps the same strike.`;
+    $('strikeSelectionSummary').textContent = `${asset} saved for the next entry. Sale expiry: ${selection.sale_expiry || 'nearest available'}. ${detail} The next expiry hedge keeps the same strike.`;
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
     $('strikeSelectionSummary').textContent = e.message || `Could not save ${asset} strike selection.`;
@@ -502,7 +502,7 @@ async function startBot() {
   if (!Number.isInteger(lots) || lots < 1 || lots > 10000) { alert('Lots must be a whole number from 1 to 10000.'); return; }
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
-  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? The bot opens at most one new trade per asset each day at or after 5:31 PM IST. Size: ${sizeText}. Bullish sells a put; bearish sells a call. Ten seconds after the option sale fills, it places a GTC futures stop-limit with the hedge level 7 ETH points or 50 BTC points from strike, and a trigger-to-limit gap of $1 for ETH or $10 for BTC. If the 80% decay target hits before the futures hedge fills, it cancels the stop and buys back the option. If the futures stop-limit fills, it buys the same-strike opposite option at the selected hedge expiry. At 5:30 PM IST expiry it leaves the expiring short option for Delta settlement and market-closes any futures and selected-expiry hedge. Market orders can incur taker fees and slippage.`)) return;
+  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? The bot opens at most one new trade per asset each day at or after 5:31 PM IST. Size: ${sizeText}. Bullish sells a put; bearish sells a call. It sells on the selected sale expiry and uses the following available expiry automatically for the same-strike opposite-option hedge. Ten seconds after the option sale fills, it places a GTC futures stop-limit with the hedge level 7 ETH points or 50 BTC points from strike, and a trigger-to-limit gap of $1 for ETH or $10 for BTC. If the 80% decay target hits before the futures hedge fills, it cancels the stop and buys back the option. At 5:30 PM IST on the sale expiry, it leaves the expiring short option for Delta settlement and market-closes any futures and hedge. Market orders can incur taker fees and slippage.`)) return;
   $('status').textContent = 'RUNNING Â· STARTING';
   $('status').className = 'state on';
   $('live').textContent = 'Starting the strategy and connecting to Deltaâ€¦';
@@ -1000,20 +1000,20 @@ def read_strike_selections() -> dict[str, dict[str, Any]]:
         row = saved.get(asset, {}) if isinstance(saved, dict) else {}
         if row.get("kind") in ("put", "call") and row.get("strike") not in (None, ""):
             result[asset] = {"kind": row["kind"], "strike": float(row["strike"]),
-                             "hedge_expiry": row.get("hedge_expiry")}
+                             "sale_expiry": row.get("sale_expiry")}
             continue
         # Read the previous two-selector format without keeping two choices.
         old_put = row.get("put")
         old_call = row.get("call")
         if old_put not in (None, "") and old_call in (None, ""):
             result[asset] = {"kind": "put", "strike": float(old_put),
-                             "hedge_expiry": row.get("hedge_expiry")}
+                             "sale_expiry": row.get("sale_expiry")}
         elif old_call not in (None, "") and old_put in (None, ""):
             result[asset] = {"kind": "call", "strike": float(old_call),
-                             "hedge_expiry": row.get("hedge_expiry")}
+                             "sale_expiry": row.get("sale_expiry")}
         else:
             result[asset] = {"kind": "auto", "strike": None,
-                             "hedge_expiry": row.get("hedge_expiry")}
+                             "sale_expiry": row.get("sale_expiry")}
     return result
 
 
@@ -1023,8 +1023,8 @@ def write_strike_selections(selections: dict[str, dict[str, Any]]) -> None:
     temporary.replace(STRIKE_SELECTION_PATH)
 
 
-def live_otm_strikes(asset: str, selected_hedge_expiry: str | None = None,
-                     strict_hedge_expiry: bool = False) -> dict[str, Any]:
+def live_otm_strikes(asset: str, selected_sale_expiry: str | None = None,
+                     strict_sale_expiry: bool = False) -> dict[str, Any]:
     products, tickers = get_products_and_tickers(asset)
     spot = current_price(asset, tickers)
     now = datetime.now().astimezone()
@@ -1032,27 +1032,33 @@ def live_otm_strikes(asset: str, selected_hedge_expiry: str | None = None,
     expiring = [(expiry, product) for expiry, product in expiring if expiry and expiry > now]
     if not expiring:
         raise RuntimeError(f"Delta returned no live option expiries for {asset}.")
-    nearest_date = min(expiry.date() for expiry, _ in expiring)
-    later_dates = [expiry.date() for expiry, _ in expiring if expiry.date() > nearest_date]
-    if not later_dates:
-        raise RuntimeError(f"Delta returned no next-expiry hedge contracts for {asset}.")
-    next_date = min(later_dates)
-    hedge_expiries = sorted({expiry.date().isoformat() for expiry, _ in expiring
-                             if expiry.date() > nearest_date})
-    if selected_hedge_expiry:
+    all_expiries = sorted({expiry.date() for expiry, _ in expiring})
+    sale_dates = all_expiries[:-1]
+    if not sale_dates:
+        raise RuntimeError(f"Delta returned no sale expiry with a later expiry available to hedge {asset}.")
+    nearest_date = sale_dates[0]
+    sale_expiries = [expiry_date.isoformat() for expiry_date in sale_dates]
+    if selected_sale_expiry:
         try:
-            requested_date = datetime.fromisoformat(selected_hedge_expiry[:10]).date().isoformat()
+            requested_date = datetime.fromisoformat(selected_sale_expiry[:10]).date().isoformat()
         except ValueError:
             requested_date = ""
-        if requested_date in hedge_expiries:
-            next_date = datetime.fromisoformat(requested_date).date()
-        elif strict_hedge_expiry:
-            raise RuntimeError("Selected hedge expiry is no longer available. Choose an available expiry.")
-    nearest = min(expiry for expiry, _ in expiring if expiry.date() == nearest_date)
+        if requested_date in sale_expiries:
+            sale_date = datetime.fromisoformat(requested_date).date()
+        elif strict_sale_expiry:
+            raise RuntimeError("Selected sale expiry is no longer available. Choose an available sale expiry.")
+        else:
+            sale_date = datetime.fromisoformat(nearest_date.isoformat()).date()
+    else:
+        sale_date = nearest_date
+    later_dates = [expiry.date() for expiry, _ in expiring if expiry.date() > sale_date]
+    if not later_dates:
+        raise RuntimeError(f"Delta returned no later expiry to hedge selected {asset} sale expiry {sale_date.isoformat()}.")
+    hedge_date = min(later_dates)
     next_call_strikes: set[float] = set()
     next_put_strikes: set[float] = set()
     for expiry, product in expiring:
-        if expiry.date() != next_date:
+        if expiry.date() != hedge_date:
             continue
         try:
             strike = float(product.get("strike_price"))
@@ -1065,7 +1071,7 @@ def live_otm_strikes(asset: str, selected_hedge_expiry: str | None = None,
     puts: set[float] = set()
     calls: set[float] = set()
     for expiry, product in expiring:
-        if expiry.date() != nearest_date:
+        if expiry.date() != sale_date:
             continue
         try:
             strike = float(product.get("strike_price"))
@@ -1077,12 +1083,11 @@ def live_otm_strikes(asset: str, selected_hedge_expiry: str | None = None,
         elif kind == "call_options" and strike > spot and strike in next_put_strikes:
             calls.add(strike)
     if not puts and not calls:
-        raise RuntimeError(f"Delta returned no OTM strikes shared by the nearest and next expiry for {asset}.")
+        raise RuntimeError(f"Delta returned no OTM strikes shared by the selected sale expiry and its following expiry for {asset}.")
     return {
         "spot": spot,
-        "expiry": nearest.isoformat(),
-        "hedge_expiries": hedge_expiries,
-        "hedge_expiry": next_date.isoformat(),
+        "sale_expiries": sale_expiries,
+        "sale_expiry": sale_date.isoformat(),
         "puts": sorted(puts),
         "calls": sorted(calls),
     }
@@ -1445,14 +1450,14 @@ def get_otm_strikes():
     if asset not in ("BTC", "ETH"):
         return jsonify(error="Choose BTC or ETH."), 400
     try:
-        explicit_expiry = request.args.get("hedge_expiry")
+        explicit_expiry = request.args.get("sale_expiry")
         requested_expiry = explicit_expiry
         if explicit_expiry == "AUTO":
             requested_expiry = None
         elif explicit_expiry is None:
-            requested_expiry = read_strike_selections().get(asset, {}).get("hedge_expiry")
+            requested_expiry = read_strike_selections().get(asset, {}).get("sale_expiry")
         chain = live_otm_strikes(asset, requested_expiry,
-                                 strict_hedge_expiry=explicit_expiry not in (None, "", "AUTO"))
+                                 strict_sale_expiry=explicit_expiry not in (None, "", "AUTO"))
     except Exception as exc:
         log.warning("Could not load %s OTM strikes: %s", asset, exc)
         return jsonify(error=f"Could not load live {asset} OTM strikes: {exc}"), 502
@@ -1466,22 +1471,22 @@ def save_strike_selection():
     if asset not in ("BTC", "ETH"):
         return jsonify(error="Choose BTC or ETH."), 400
     try:
-        selected_expiry = body.get("hedge_expiry")
+        selected_expiry = body.get("sale_expiry")
         chain = live_otm_strikes(
             asset, selected_expiry,
-            strict_hedge_expiry=selected_expiry not in (None, "", "AUTO"),
+            strict_sale_expiry=selected_expiry not in (None, "", "AUTO"),
         )
         kind = str(body.get("kind", "auto")).lower()
         if kind == "auto":
             selection = {"kind": "auto", "strike": None,
-                         "hedge_expiry": selected_expiry if selected_expiry not in ("", "AUTO") else None}
+                         "sale_expiry": selected_expiry if selected_expiry not in (None, "", "AUTO") else None}
         elif kind in ("put", "call"):
             strike = float(body.get("strike"))
             allowed = {float(value) for value in chain[f"{kind}s"]}
             if strike not in allowed:
                 raise ValueError(f"{strike:g} is no longer an available shared OTM {kind} strike. Refresh the strike list and choose an available strike.")
             selection = {"kind": kind, "strike": strike,
-                         "hedge_expiry": selected_expiry if selected_expiry not in ("", "AUTO") else None}
+                         "sale_expiry": selected_expiry if selected_expiry not in (None, "", "AUTO") else None}
         else:
             raise ValueError("Choose an OTM put, Automatic selection, or an OTM call.")
     except (TypeError, ValueError) as exc:
@@ -1496,7 +1501,7 @@ def save_strike_selection():
     except OSError as exc:
         log.exception("Could not save %s strike selection", asset)
         return jsonify(error=f"Could not save strike selection: {exc}"), 500
-    return jsonify(ok=True, asset=asset, selection=selection, expiry=chain["expiry"])
+    return jsonify(ok=True, asset=asset, selection=selection, sale_expiry=chain["sale_expiry"])
 
 
 @app.post("/api/timeframe")
