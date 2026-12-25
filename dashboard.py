@@ -516,7 +516,7 @@ async function startBot() {
   if (!Number.isInteger(lots) || lots < 1 || lots > 10000) { alert('Lots must be a whole number from 1 to 10000.'); return; }
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
-  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? Saving a sale expiry or strike while the strategy is running requests an immediate entry if that asset has no open trade; otherwise it queues entry for 5:31 PM IST after the current trade expiry cycle. Size: ${sizeText}. Automatic sells a put when bullish and a call when bearish; a saved manual call or put overrides the EMA and uses its exact strike. It sells on the selected sale expiry and uses the following available expiry automatically for the same-strike opposite-option hedge. Ten seconds after the option sale fills, it places a GTC futures stop-limit with the hedge level 7 ETH points or 50 BTC points from strike, and a trigger-to-limit gap of $1 for ETH or $10 for BTC. If the 80% decay target hits before the futures hedge fills, it cancels the stop and buys back the option. At 5:30 PM IST on the sale expiry, it leaves the expiring short option for Delta settlement and market-closes any futures and hedge. Market orders can incur taker fees and slippage.`)) return;
+  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? Starting or saving a sale expiry/strike requests an immediate entry for each selected asset with no live open trade; an asset with a live trade waits until its next 5:31 PM IST expiry cycle. Size: ${sizeText}. Automatic sells a put when bullish and a call when bearish; a saved manual call or put overrides the EMA and uses its exact strike. It sells on the selected sale expiry and uses the following available expiry automatically for the same-strike opposite-option hedge. Ten seconds after the option sale fills, it places a GTC futures stop-limit with the hedge level 7 ETH points or 50 BTC points from strike, and a trigger-to-limit gap of $1 for ETH or $10 for BTC. If the 80% decay target hits before the futures hedge fills, it cancels the stop and buys back the option. At 5:30 PM IST on the sale expiry, it leaves the expiring short option for Delta settlement and market-closes any futures and hedge. Market orders can incur taker fees and slippage.`)) return;
   $('status').textContent = 'RUNNING Â· STARTING';
   $('status').className = 'state on';
   $('live').textContent = 'Starting the strategy and connecting to Deltaâ€¦';
@@ -526,6 +526,11 @@ async function startBot() {
     const r = await fetch('/api/start', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({timeframe,segment,...sizes})});
     const d = await r.json();
     if (!r.ok) { alert(d.error || 'Could not start strategy.'); refresh(); return; }
+    if (d.entry_request_error) $('live').textContent = `Strategy started, but could not confirm the immediate entry: ${d.entry_request_error}`;
+    else {
+      const entries = Object.entries(d.entry_requests || {}).map(([asset, message]) => `${asset}: ${message}`).join('; ');
+      if (entries) $('live').textContent = `Strategy started. ${entries}`;
+    }
     // Refresh runs in the background; Delta's position endpoints can respond
     // more slowly than the local process launch, so don't delay this feedback.
     refresh();
@@ -1081,7 +1086,17 @@ def request_entries_after_save(assets: list[str]) -> dict[str, str]:
         if asset not in ("BTC", "ETH"):
             continue
         trade = trades.get(asset) if isinstance(trades, dict) else None
+        live_trade = False
         if trade:
+            option = trade.get("option") if isinstance(trade, dict) else None
+            try:
+                product_id = int((option or {}).get("product_id"))
+                product_symbol = str((option or {}).get("symbol", ""))
+                positions = get_margined_positions([product_id])
+                live_trade = abs(int(float((positions.get(product_symbol) or {}).get("size", 0) or 0))) > 0
+            except Exception as exc:
+                raise RuntimeError(f"Could not confirm whether {asset} has an open Delta option position: {exc}") from exc
+        if live_trade:
             expiry_text = ((trade.get("option") or {}).get("expiry")
                            if isinstance(trade, dict) else None)
             try:
@@ -1712,7 +1727,17 @@ def start():
             strategy_requested_running = False
             strategy_environment = None
             return jsonify(error=f"Could not launch strategy: {exc}"), 500
-    return jsonify(ok=True, timeframe=timeframe)
+    entry_requests = {}
+    entry_request_error = None
+    try:
+        entry_requests = request_entries_after_save(
+            [asset for asset in segment.split(",") if asset in ("BTC", "ETH")]
+        )
+    except Exception as exc:
+        entry_request_error = str(exc)
+        log.exception("Could not queue selected live entries after strategy start")
+    return jsonify(ok=True, timeframe=timeframe, entry_requests=entry_requests,
+                   entry_request_error=entry_request_error)
 
 
 @app.post("/api/lot-size")
