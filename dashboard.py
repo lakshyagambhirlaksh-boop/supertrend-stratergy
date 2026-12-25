@@ -289,12 +289,14 @@ async function refresh() {
     $('accountBalance').className = `connection-value ${hasInrBalance ? '' : 'error'}`;
     $('accountBalance').title = d.balance_error || 'Delta USD wallet balance converted at the fixed rate of â‚¹85 per USD.';
     const tradeRows = d.trade_activity || [];
-    if (d.trade_activity_error) {
+    if (d.trade_activity_error && !tradeRows.length) {
       $('tradeActivity').innerHTML = `<p class="error">Could not read Delta fills: ${escapeHtml(d.trade_activity_error)}</p>`;
     } else if (!tradeRows.length) {
       $('tradeActivity').innerHTML = '<p class="note">No Delta fills found for these segments yet.</p>';
     } else {
-      $('tradeActivity').innerHTML = `<table class="activity-table"><thead><tr><th>Time (IST)</th><th>Segment</th><th>Entry</th><th>Side</th><th>Maker/Taker</th><th>Reason</th><th>Entry price</th><th>Exit price</th><th>Realized P&amp;L</th></tr></thead><tbody>${tradeRows.map(t => {
+      const staleTradeNote = d.trade_activity_error
+        ? `<p class="note">Trade history refresh is retrying. Showing the last successful update.</p>` : '';
+      $('tradeActivity').innerHTML = `${staleTradeNote}<table class="activity-table"><thead><tr><th>Time (IST)</th><th>Segment</th><th>Entry</th><th>Side</th><th>Maker/Taker</th><th>Reason</th><th>Entry price</th><th>Exit price</th><th>Realized P&amp;L</th></tr></thead><tbody>${tradeRows.map(t => {
         const stopHit = String(t.event).includes('SL HIT');
         const isExit = stopHit || String(t.event).includes('EXIT') || String(t.event).includes('CLOSE');
         const side = String(t.event).includes('LONG') ? 'LONG' : String(t.event).includes('SHORT') ? 'SHORT' : 'â€”';
@@ -939,7 +941,9 @@ def get_recent_trade_activity() -> tuple[list[dict[str, Any]], str | None]:
         )
         error = None
     except Exception as exc:
-        rows, error = [], str(exc)
+        error = str(exc)
+        with trade_activity_lock:
+            rows = list(trade_activity_cache["rows"])
     with trade_activity_lock:
         trade_activity_cache.update(checked_at=time.monotonic(), rows=rows, error=error)
     return list(rows), error

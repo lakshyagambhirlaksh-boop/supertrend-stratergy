@@ -48,25 +48,47 @@ def status(health: str, message: str) -> None:
 
 def request_api(method: str, path: str, params: dict[str, Any] | None = None,
                 body: dict[str, Any] | None = None, auth: bool = False) -> dict[str, Any]:
+    method = method.upper()
     query = "?" + urlencode(params) if params else ""
     payload = json.dumps(body, separators=(",", ":")) if body is not None else ""
-    headers = {"Accept": "application/json", "Content-Type": "application/json"}
-    if auth:
-        if not API_KEY or not API_SECRET:
-            raise RuntimeError("Delta API credentials are missing.")
-        stamp = str(int(time.time()))
-        signature = hmac.new(API_SECRET.encode(), (method.upper() + stamp + path + query + payload).encode(), hashlib.sha256).hexdigest()
-        headers.update({"api-key": API_KEY, "timestamp": stamp, "signature": signature})
-    response = session.request(method.upper(), API_BASE + path, params=params,
-                               data=payload if payload else None, headers=headers, timeout=15)
-    try:
-        response.raise_for_status()
-        data = response.json()
-    except Exception as exc:
-        raise RuntimeError(f"Delta HTTP {response.status_code}: {response.text[:400]}") from exc
-    if not data.get("success", False):
-        raise RuntimeError(f"Delta API rejected request: {data.get('error', data)}")
-    return data
+    attempts = 3 if method == "GET" else 1
+    for attempt in range(attempts):
+        headers = {"Accept": "application/json", "Content-Type": "application/json"}
+        if auth:
+            if not API_KEY or not API_SECRET:
+                raise RuntimeError("Delta API credentials are missing.")
+            stamp = str(int(time.time()))
+            signature = hmac.new(
+                API_SECRET.encode(), (method + stamp + path + query + payload).encode(), hashlib.sha256
+            ).hexdigest()
+            headers.update({"api-key": API_KEY, "timestamp": stamp, "signature": signature})
+        try:
+            response = session.request(
+                method, API_BASE + path, params=params, data=payload if payload else None,
+                headers=headers, timeout=(3.05, 8),
+            )
+        except requests.exceptions.RequestException as exc:
+            if attempt + 1 >= attempts:
+                raise
+            log.warning("Temporary Delta GET connection failure for %s; retry %d/%d: %s",
+                        path, attempt + 1, attempts - 1, exc)
+            time.sleep(0.4 * (attempt + 1))
+            continue
+        if method == "GET" and response.status_code in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
+            log.warning("Delta GET %s returned HTTP %d; retry %d/%d.",
+                        path, response.status_code, attempt + 1, attempts - 1)
+            response.close()
+            time.sleep(0.4 * (attempt + 1))
+            continue
+        try:
+            response.raise_for_status()
+            data = response.json()
+        except Exception as exc:
+            raise RuntimeError(f"Delta HTTP {response.status_code}: {response.text[:400]}") from exc
+        if not data.get("success", False):
+            raise RuntimeError(f"Delta API rejected request: {data.get('error', data)}")
+        return data
+    raise RuntimeError(f"Delta {method} {path} failed after retries.")
 
 
 def signed_request(method: str, path: str, params: dict[str, Any] | None = None,
