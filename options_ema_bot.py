@@ -280,7 +280,7 @@ def order(product: dict[str, Any], side: str, size: int, tag: str,
           reduce_only: bool = False) -> dict[str, Any]:
     body = {"product_id": product["product_id"], "size": int(size), "side": side,
             "order_type": "market_order", "time_in_force": "ioc",
-            "reduce_only": reduce_only or tag.startswith(("target-", "expiry-", "maxloss-close-")),
+            "reduce_only": reduce_only or tag.startswith(("target-", "expiry-")),
             "client_order_id": f"optbot-{tag}-{int(time.time())}-{uuid.uuid4().hex[:6]}"[:32]}
     data = request_api("POST", "/v2/orders", body=body, auth=True)
     result = data.get("result") or {}
@@ -455,147 +455,78 @@ def hedge_stop_prices(asset: str, direction: str, strike: float) -> tuple[str, f
     return "sell", limit_price + gap, limit_price
 
 
-def live_hedged_positions(trade: dict[str, Any], require_all: bool = True
-                          ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
-    """Return Delta's current positions and top-of-book quotes for the three legs."""
-    products = {
-        "short_option": trade.get("option") or {},
-        "future": trade.get("future") or {},
-        "hedge_option": trade.get("hedge_option") or {},
-    }
-    if any(not product.get("product_id") or not product.get("symbol") for product in products.values()):
-        raise RuntimeError("The three-leg hedge product details are incomplete; payoff check is paused.")
-    ids = ",".join(str(product["product_id"]) for product in products.values())
-    payload = request_api("GET", "/v2/positions/margined", {"product_ids": ids}, auth=True)
-    rows = payload.get("result") or []
-    by_symbol = {str(row.get("product_symbol")): row for row in rows if row.get("product_symbol")}
-    positions: dict[str, dict[str, Any]] = {}
-    for name, product in products.items():
-        position = by_symbol.get(str(product["symbol"]))
-        if not position or not int(float(position.get("size", 0) or 0)):
-            if not require_all:
-                continue
-            raise RuntimeError(f"Delta does not confirm the {name.replace('_', ' ')} leg open yet.")
-        positions[name] = position
-    symbols = ",".join(str(products[name]["symbol"]) for name in positions)
-    tickers: dict[str, dict[str, Any]] = {}
-    if symbols:
-        tick_payload = request_api("GET", f"/v2/tickers/{symbols}")
-        result = tick_payload.get("result") or []
-        tick_rows = [result] if isinstance(result, dict) else result
-        tickers = {str(row.get("symbol")): row for row in tick_rows if row.get("symbol")}
-    return positions, tickers
+def close_expiry_position(product: dict[str, Any], asset: str, tag: str,
+                          state: dict[str, Any]) -> int:
+    """Reduce-only market-close a live Delta position; return the remaining lots."""
+    if not product.get("product_id") or not product.get("symbol"):
+        raise RuntimeError(f"{asset}: expiry close is missing product details for {tag}.")
+    payload = request_api("GET", "/v2/positions/margined",
+                          {"product_ids": str(product["product_id"])}, auth=True)
+    position = next((row for row in (payload.get("result") or [])
+                     if str(row.get("product_symbol")) == str(product["symbol"])), None)
+    signed_size = int(float((position or {}).get("size", 0) or 0))
+    if signed_size == 0:
+        return 0
+    execution = place_market_order(product, "buy" if signed_size < 0 else "sell",
+                                   abs(signed_size), tag, state)
+    return max(0, abs(signed_size) - int(execution["filled_size"]))
 
 
-def payoff_risk_metrics(trade: dict[str, Any], positions: dict[str, dict[str, Any]],
-                        tickers: dict[str, dict[str, Any]]) -> tuple[float, float]:
-    """Return executable current P&L and worst expiry payoff for the three legs."""
-    products = {
-        "short_option": trade.get("option") or {},
-        "future": trade.get("future") or {},
-        "hedge_option": trade.get("hedge_option") or {},
-    }
-    legs: list[tuple[int, float, float, str, float]] = []
-    current_pnl = 0.0
-    strikes: list[float] = []
-    high_tail_slope = 0.0
-    for name, product in products.items():
-        symbol = str(product["symbol"])
-        position = positions[name]
-        signed_size = int(float(position.get("size", 0)))
-        entry = float(position.get("entry_price"))
-        metadata = position.get("product") or {}
-        contract_value = float(metadata.get("contract_value") or product.get("contract_value") or 0)
-        if contract_value <= 0:
-            raise RuntimeError(f"Delta did not provide a usable contract value for {symbol}.")
-        ticker = tickers.get(symbol) or {}
-        quotes = ticker.get("quotes") or {}
-        exit_quote = quotes.get("best_ask" if signed_size < 0 else "best_bid")
-        if exit_quote in (None, "", 0, "0"):
-            raise RuntimeError(f"Delta did not provide the executable close quote for {symbol}.")
-        current_pnl += (float(exit_quote) - entry) * signed_size * contract_value
-        contract_type = str(metadata.get("contract_type") or product.get("contract_type") or "")
-        strike_raw = metadata.get("strike_price", product.get("strike"))
-        strike = float(strike_raw) if strike_raw not in (None, "") else 0.0
-        if contract_type in ("call_options", "put_options"):
-            if strike <= 0:
-                raise RuntimeError(f"Delta did not provide a strike for {symbol} payoff analysis.")
-            strikes.append(strike)
-        elif contract_type not in ("futures", "perpetual_futures"):
-            raise RuntimeError(f"Unsupported product type for payoff analysis: {contract_type or symbol}.")
-        if contract_type in ("perpetual_futures", "futures") or contract_type == "call_options":
-            high_tail_slope += signed_size * contract_value
-        legs.append((signed_size, entry, contract_value, contract_type, strike))
-
-    if not strikes:
-        raise RuntimeError("The hedged options have no payoff strike to analyze.")
-    max_strike = max(strikes)
-    # Expiry payoff is piecewise linear, so check zero and each option kink.
-    scenario_prices = {0.0, max_strike}
-    for strike in strikes:
-        scenario_prices.add(strike)
-        scenario_prices.add(max(0.0, strike - max(0.01, strike * 1e-8)))
-        scenario_prices.add(strike + max(0.01, strike * 1e-8))
-    scenario_prices.add(max_strike * 2 + 1.0)
-
-    def pnl_at_expiry(underlying: float) -> float:
-        result = 0.0
-        for signed_size, entry, contract_value, contract_type, strike in legs:
-            if contract_type in ("futures", "perpetual_futures"):
-                result += (underlying - entry) * signed_size * contract_value
-            elif contract_type == "call_options":
-                result += (max(underlying - strike, 0.0) - entry) * signed_size * contract_value
-            elif contract_type == "put_options":
-                result += (max(strike - underlying, 0.0) - entry) * signed_size * contract_value
-        return result
-
-    if high_tail_slope < -1e-9:
-        raise RuntimeError("The three-leg payoff has unbounded loss above the highest strike; automatic max-loss comparison is disabled.")
-    max_loss_pnl = min(pnl_at_expiry(price) for price in scenario_prices)
-    return current_pnl, max_loss_pnl
-
-
-def close_hedged_trade_for_payoff_loss(asset: str, trade: dict[str, Any], state: dict[str, Any],
-                                       positions: dict[str, dict[str, Any]]) -> bool:
-    """Reduce-only market-close all three legs, resuming safely after partial fills."""
-    names = ("short_option", "future", "hedge_option")
-    products = {
-        "short_option": trade["option"],
-        "future": trade["future"],
-        "hedge_option": trade["hedge_option"],
-    }
-    remaining = trade.setdefault("payoff_close_remaining", {
-        name: abs(int(float((positions.get(name) or {}).get("size", 0)))) for name in names
-    })
-    trade["phase"] = "payoff_loss_close_pending"
+def close_expiry_hedge_legs(asset: str, trade: dict[str, Any], state: dict[str, Any]) -> bool:
+    """At the short option expiry, close any live futures and next-expiry hedge legs."""
+    if trade.get("phase") != "expiry_close_pending":
+        status("OK", f"{asset}: 5:30 PM IST expiry; market-closing futures and next-expiry hedge.")
+    trade["phase"] = "expiry_close_pending"
     save_state(state)
-    for name in names:
-        quantity = int(remaining.get(name, 0))
-        if quantity <= 0:
-            continue
-        position = positions.get(name)
-        if not position:
-            remaining[name] = 0
+    errors: list[str] = []
+    stop = trade.get("hedge_stop_order")
+    if stop and str(stop.get("state", "")).lower() not in ("closed", "cancelled", "rejected", "expired"):
+        try:
+            cancel(stop)
+            stop.update(get_order(stop["id"], order_product_id(stop)))
+            stop["order_type"] = "stop_limit_order"
+            trade["future_filled_size"] = max(int(trade.get("future_filled_size", 0)), stop_filled_size(stop))
+            if str(stop.get("state", "")).lower() not in ("cancelled", "rejected", "expired"):
+                raise RuntimeError(f"stop-limit is still {stop.get('state', 'unconfirmed')}")
+            trade["hedge_stop_cancelled"] = True
             save_state(state)
-            continue
-        signed_size = int(float(position.get("size", 0)))
-        if not signed_size:
-            remaining[name] = 0
-            save_state(state)
-            continue
-        quantity = min(quantity, abs(signed_size))
-        side = "buy" if signed_size < 0 else "sell"
-        execution = place_market_order(
-            products[name], side, quantity, f"maxloss-close-{asset}-{name}", state
-        )
-        remaining[name] = max(0, quantity - int(execution["filled_size"]))
-        save_state(state)
-    if all(int(remaining.get(name, 0)) <= 0 for name in names):
-        state.setdefault("trades", {}).pop(asset, None)
-        save_state(state)
-        status("OK", f"{asset}: all three hedge legs market-closed after the 30-minute payoff max-loss threshold.")
-        return True
-    return False
+        except Exception as exc:
+            log.exception("%s 5:30 expiry futures stop cancellation failed; it will retry.", asset)
+            status("RETRYING", f"{asset}: confirming the futures stop is cancelled before expiry close.")
+            return False
+    future = trade.get("future") or {}
+    if future:
+        try:
+            remaining = close_expiry_position(future, asset, f"expiry-{asset}-future", state)
+            trade["future_lots"] = remaining
+            if remaining == 0:
+                trade["future"] = None
+        except Exception as exc:
+            errors.append(f"futures: {exc}")
+            log.exception("%s 5:30 expiry futures close failed; it will retry.", asset)
+    hedge_option = trade.get("hedge_option") or {}
+    if hedge_option:
+        try:
+            remaining = close_expiry_position(hedge_option, asset, f"expiry-{asset}-hedge", state)
+            trade["option_hedge_filled_size"] = remaining
+            if remaining == 0:
+                trade["hedge_option_closed_at"] = datetime.now(IST).isoformat()
+        except Exception as exc:
+            errors.append(f"next-expiry hedge: {exc}")
+            log.exception("%s 5:30 expiry option hedge close failed; it will retry.", asset)
+    save_state(state)
+    if errors or trade.get("future") or int(trade.get("option_hedge_filled_size", 0)) > 0:
+        status("RETRYING", f"{asset}: retrying the unfilled 5:30 PM expiry close.")
+        return False
+    state.setdefault("trades", {}).pop(asset, None)
+    save_state(state)
+    status("OK", f"{asset}: futures and next-expiry hedge closed; expiring option left to Delta settlement.")
+    return True
+
+
+def close_expiring_carry(asset: str, carry: dict[str, Any], state: dict[str, Any]) -> int:
+    option = carry.get("option") or {}
+    return close_expiry_position(option, asset, f"expiry-{asset}-carry", state)
 
 
 def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
@@ -619,7 +550,17 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
         if now < carry_expiry:
             retained.append(carry)
         else:
-            status("OK", f"{asset}: carried next-expiry hedge reached expiry and was removed from tracking.")
+            try:
+                remaining = close_expiring_carry(asset, carry, state)
+                if remaining > 0:
+                    carry["lots"] = remaining
+                    retained.append(carry)
+                    status("RETRYING", f"{asset}: retrying the remaining carried-hedge expiry close.")
+                else:
+                    status("OK", f"{asset}: carried next-expiry hedge market-closed at expiry.")
+            except Exception:
+                retained.append(carry)
+                log.exception("%s carried next-expiry hedge close failed; it will retry.", asset)
     if len(retained) != len(carry_hedges):
         state["carry_hedges"] = retained
         save_state(state)
@@ -653,56 +594,16 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
             save_state(state)
             return
     if trade:
-        if trade.get("phase") == "hedge_only":
-            hedge_option = trade.get("hedge_option") or {}
-            hedge_size = int(trade.get("option_hedge_filled_size", 0))
-            if hedge_option and hedge_size > 0:
-                existing = {str((item.get("option") or {}).get("symbol")) for item in state["carry_hedges"]}
-                if str(hedge_option.get("symbol")) not in existing:
-                    state["carry_hedges"].append({
-                        "asset": asset, "option": hedge_option, "lots": hedge_size,
-                        "entry_price": trade.get("hedge_option_entry_price"),
-                        "carried_at": trade.get("short_option_settled_at") or now.isoformat(),
-                    })
-            state.setdefault("trades", {}).pop(asset, None)
-            save_state(state)
-            return
         latest_premium = ticks.get(trade["option"]["symbol"], {}).get("close")
         if latest_premium not in (None, "", 0, "0"):
             trade["last_premium"] = float(latest_premium)
             save_state(state)
         expiry = datetime.fromisoformat(trade["option"]["expiry"])
-        if trade.get("phase") == "payoff_loss_close_pending":
-            positions, _ = live_hedged_positions(trade, require_all=False)
-            close_hedged_trade_for_payoff_loss(asset, trade, state, positions)
+        if expiry.tzinfo is None:
+            expiry = expiry.replace(tzinfo=IST)
+        if datetime.now(IST) >= expiry:
+            close_expiry_hedge_legs(asset, trade, state)
             return
-        if trade.get("hedge_open") and trade.get("hedge_time"):
-            hedged_at = datetime.fromisoformat(trade["hedge_time"])
-            if hedged_at.tzinfo is None:
-                hedged_at = hedged_at.replace(tzinfo=IST)
-            if (datetime.now(IST) - hedged_at).total_seconds() >= 30 * 60:
-                positions, live_tickers = live_hedged_positions(trade, require_all=False)
-                if not positions:
-                    trade["phase"] = "closed_externally"
-                    trade["hedge_open"] = False
-                    trade["closed_externally_at"] = datetime.now(IST).isoformat()
-                    save_state(state)
-                    status("OK", f"{asset}: Delta confirms the dashboard trade is already closed; no replacement entry will be opened.")
-                    return
-                if len(positions) != 3:
-                    raise RuntimeError(f"Delta shows only {len(positions)} of the three hedge legs open; payoff check paused for manual reconciliation.")
-                current_pnl, max_loss_pnl = payoff_risk_metrics(trade, positions, live_tickers)
-                trade["payoff_review"] = {
-                    "reviewed_at": datetime.now(IST).isoformat(),
-                    "current_pnl": current_pnl,
-                    "max_loss_pnl": max_loss_pnl,
-                }
-                save_state(state)
-                if current_pnl <= max_loss_pnl:
-                    log.info("TRADE_EVENT|%s|%s 30-minute payoff maximum-loss threshold", datetime.now(IST).strftime("%H:%M:%S"), asset.lower())
-                    status("OK", f"{asset}: 30-minute payoff max-loss threshold reached; closing all three legs at market.")
-                    close_hedged_trade_for_payoff_loss(asset, trade, state, positions)
-                    return
         if trade.get("phase") == "entry_pending":
             execution = place_market_order(trade["option"], "sell", int(trade["lots"]), f"entry-{asset}", state)
             filled_size = int(execution["filled_size"])
@@ -741,53 +642,6 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
             else:
                 trade["lots"] = remaining
                 trade["phase"] = "short_open"
-            save_state(state)
-            return
-        if trade.get("hedge_open"):
-            if datetime.now(IST) >= expiry:
-                if trade.get("future"):
-                    p = trade["future"]
-                    future_lots = int(trade.get("future_lots", trade["lots"]))
-                    execution = place_market_order(p, "sell" if trade["future_side"] == "buy" else "buy",
-                                                   future_lots, f"expiry-{asset}", state)
-                    remaining = future_lots - int(execution["filled_size"])
-                    trade["future_lots"] = remaining
-                    if remaining <= 0:
-                        trade["future"] = None
-                if not trade.get("future"):
-                    hedge_option = trade.get("hedge_option") or {}
-                    hedge_size = int(trade.get("option_hedge_filled_size", 0))
-                    if hedge_option and hedge_size > 0:
-                        state["carry_hedges"].append({
-                            "asset": asset, "option": hedge_option, "lots": hedge_size,
-                            "entry_price": trade.get("hedge_option_entry_price"),
-                            "carried_at": datetime.now(IST).isoformat(),
-                        })
-                    state.setdefault("trades", {}).pop(asset, None)
-                    save_state(state)
-            return
-        if datetime.now(IST) >= expiry:
-            stop = trade.get("hedge_stop_order")
-            if stop:
-                if str(stop.get("state", "")).lower() not in ("closed", "cancelled", "rejected", "expired"):
-                    cancel(stop)
-                stop.update(get_order(stop["id"], order_product_id(stop)))
-                stop["order_type"] = "stop_limit_order"
-                filled = max(int(trade.get("future_filled_size", 0)), stop_filled_size(stop))
-                option_filled = int(trade.get("option_hedge_filled_size", 0))
-                if filled > option_filled and trade.get("hedge_option"):
-                    execution = place_market_order(trade["hedge_option"], "buy", filled - option_filled,
-                                                   f"option-hedge-{asset}", state)
-                    trade["option_hedge_filled_size"] = option_filled + int(execution["filled_size"])
-                if filled > 0:
-                    trade["future_filled_size"] = filled
-                    trade["future_lots"] = min(filled, int(trade["option_hedge_filled_size"]))
-                    trade["hedge_open"] = trade["future_lots"] > 0
-                    if trade["hedge_open"]:
-                        trade["phase"] = "hedged"
-                        save_state(state)
-                        return
-            state["trades"].pop(asset, None)
             save_state(state)
             return
         # Refresh the stop-limit hedge first. Buy the matching option only for

@@ -262,7 +262,6 @@ async function refresh() {
       const pnlValue = p.unrealized_pnl == null ? NaN : Number(p.unrealized_pnl);
       const pnlText = Number.isFinite(pnlValue) ? formatPnl(pnlValue) : 'unavailable';
       const pnlClass = !Number.isFinite(pnlValue) || pnlValue === 0 ? 'pnl-flat' : pnlValue > 0 ? 'pnl-positive' : 'pnl-negative';
-      const payoffText = p.payoff_review?.max_loss_pnl == null ? 'Starts 30 min after hedge' : formatPnl(p.payoff_review.max_loss_pnl);
       const hedgeStatus = p.hedge_status || 'NOT FILLED';
       const hedgeLegs = ['FILLED', 'PARTIAL', 'NEXT EXPIRY OPEN'].includes(hedgeStatus) && (p.hedge_legs || []).length
         ? `<div class="trade-legs"><strong>Hedge positions</strong><br>${p.hedge_legs.map(leg => {
@@ -274,7 +273,7 @@ async function refresh() {
           }).join('<br>')}</div>` : '';
       const isCarryHedge = ['hedge_only', 'carry_hedge'].includes(p.phase);
       const entryLabel = isCarryHedge ? 'Hedge entry price' : 'Entry price';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="trade-summary-grid"><div class="trade-hedge"><div class="trade-hedge-label">Hedge</div><div class="trade-hedge-value">${escapeHtml(hedgeStatus)}</div></div><div class="trade-right"><div><div class="trade-field-label">Strike</div><div class="trade-field-value">${strikeText}</div></div><div><div class="trade-field-label">${entryLabel}</div><div class="trade-field-value">${entryText}</div></div><div><div class="trade-field-label">Target</div><div class="trade-field-value">${isCarryHedge ? '—' : riskTargetText}</div></div><div><div class="trade-field-label">Running P&amp;L (bid/ask)</div><div class="trade-field-value ${pnlClass}">${escapeHtml(pnlText)}</div></div><div><div class="trade-field-label">Payoff maximum loss</div><div class="trade-field-value">${isCarryHedge ? '—' : escapeHtml(payoffText)}</div></div></div>${hedgeLegs}</div></div>`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="trade-summary-grid"><div class="trade-hedge"><div class="trade-hedge-label">Hedge</div><div class="trade-hedge-value">${escapeHtml(hedgeStatus)}</div></div><div class="trade-right"><div><div class="trade-field-label">Strike</div><div class="trade-field-value">${strikeText}</div></div><div><div class="trade-field-label">${entryLabel}</div><div class="trade-field-value">${entryText}</div></div><div><div class="trade-field-label">Target</div><div class="trade-field-value">${isCarryHedge ? '—' : riskTargetText}</div></div><div><div class="trade-field-label">Running P&amp;L (bid/ask)</div><div class="trade-field-value ${pnlClass}">${escapeHtml(pnlText)}</div></div></div>${hedgeLegs}</div></div>`;
       }).join('') : '<p class="note">No confirmed open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.api_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -473,7 +472,7 @@ async function startBot() {
   if (!Number.isInteger(lots) || lots < 1 || lots > 10000) { alert('Lots must be a whole number from 1 to 10000.'); return; }
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
-  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? The bot opens at most one new trade per asset each day at or after 5:31 PM IST. Size: ${sizeText}. Bullish sells a put; bearish sells a call. Ten seconds after the option sale fills, the bot places a GTC futures stop-limit (ETH trigger/limit gap $1; BTC gap $10). If the 80% decay target hits first, it cancels the stop and buys back the option. If the futures stop-limit fills, it buys the same-strike opposite option at the next expiry. Market orders can incur taker fees and slippage.`)) return;
+  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? The bot opens at most one new trade per asset each day at or after 5:31 PM IST. Size: ${sizeText}. Bullish sells a put; bearish sells a call. Ten seconds after the option sale fills, the bot places a GTC futures stop-limit (ETH trigger/limit gap $1; BTC gap $10). If the 80% decay target hits before the futures hedge fills, it cancels the stop and buys back the option. If the futures stop-limit fills, it buys the same-strike opposite option at the next expiry. At 5:30 PM IST expiry it leaves the expiring short option for Delta settlement and market-closes any futures and next-expiry hedge. Market orders can incur taker fees and slippage.`)) return;
   $('status').textContent = 'RUNNING Â· STARTING';
   $('status').className = 'state on';
   $('live').textContent = 'Starting the strategy and connecting to Deltaâ€¦';
@@ -908,8 +907,6 @@ def get_recent_trade_activity() -> tuple[list[dict[str, Any]], str | None]:
                 order_reasons[order_id] = "EMA 9/21 option entry"
             elif client_id.startswith("optbot-target-"):
                 order_reasons[order_id] = "80% option premium decay target"
-            elif client_id.startswith("optbot-maxloss-close-"):
-                order_reasons[order_id] = "30-minute payoff maximum-loss close"
             elif client_id.startswith("optbot-hedge-option-"):
                 order_reasons[order_id] = "Futures hedge protection"
             elif client_id.startswith("optbot-"):
@@ -1154,7 +1151,6 @@ def build_status_snapshot() -> dict[str, Any]:
                 "risk_reward_target": float(trade.get("entry_premium", 0)) * 0.2,
                 "phase": trade.get("phase", ""), "strike": option.get("strike"),
                 "hedge_option_type": trade.get("hedge_option_type"),
-                "payoff_review": trade.get("payoff_review"),
                 "confirmed_open": None,
                 "hedge_open": bool(trade.get("hedge_open")), "expiry": option.get("expiry"),
                 "hedge_filled_size": max(int(trade.get("future_filled_size", 0)),
@@ -1184,7 +1180,7 @@ def build_status_snapshot() -> dict[str, Any]:
                 "risk_reward_target": None, "phase": "carry_hedge",
                 "strike": option.get("strike"),
                 "hedge_option_type": option.get("contract_type"),
-                "payoff_review": None, "confirmed_open": None,
+                "confirmed_open": None,
                 "hedge_open": False, "expiry": option.get("expiry"),
                 "hedge_filled_size": int(carry.get("lots", 0)),
                 "future_filled_size": 0, "option_hedge_filled_size": int(carry.get("lots", 0)),
