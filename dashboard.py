@@ -870,8 +870,10 @@ def get_recent_trade_activity() -> tuple[list[dict[str, Any]], str | None]:
         fills = fetch_delta_history("/v2/fills")
         history = fetch_delta_history("/v2/orders/history")
         dashboard_order_ids: set[str] = set()
+        dashboard_symbols: set[str] = set()
         stop_order_ids: set[str] = set()
         order_reasons: dict[str, str] = {}
+        related_manual_close_ids: set[str] = set()
         for order in history:
             order_id = order.get("id")
             if order_id is None:
@@ -891,8 +893,24 @@ def get_recent_trade_activity() -> tuple[list[dict[str, Any]], str | None]:
                 order_reasons[order_id] = "80% option premium decay target"
             elif client_id.startswith("optbot-hedge-option-"):
                 order_reasons[order_id] = "Futures hedge protection"
-            else:
+            elif client_id.startswith("optbot-"):
                 order_reasons[order_id] = "Automated strategy order"
+        for fill in fills:
+            if str(fill.get("order_id", "")) in dashboard_order_ids and is_supported_history_fill(fill):
+                symbol = str(fill.get("product_symbol") or (fill.get("product") or {}).get("symbol") or "")
+                if symbol:
+                    dashboard_symbols.add(symbol)
+        for order in history:
+            order_id = order.get("id")
+            if order_id is None:
+                continue
+            order_id = str(order_id)
+            if bool(order.get("reduce_only")) and str(order.get("product_symbol", "")) in dashboard_symbols:
+                # Keep a manual Delta close only when it exits a contract that
+                # this dashboard's bot traded; exclude unrelated account fills.
+                related_manual_close_ids.add(order_id)
+                order_reasons[order_id] = "Manual close on Delta"
+        dashboard_order_ids.update(related_manual_close_ids)
         fills = [
             fill for fill in fills
             if is_supported_history_fill(fill)
