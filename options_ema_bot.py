@@ -31,6 +31,7 @@ TIMEFRAME = os.getenv("TIMEFRAME", "1h").lower()
 SYMBOLS = tuple(x.strip().upper() for x in os.getenv("TRADE_SYMBOLS", "BTC,ETH").split(",") if x.strip())
 LOTS = int(os.getenv("LOTS_PER_SEGMENT", "1"))
 STATE_PATH = Path(__file__).with_name(".options_ema_state.json")
+STRIKE_SELECTION_PATH = Path(__file__).with_name(".options_strike_selection.json")
 POLL = 2
 IST = ZoneInfo("Asia/Kolkata")
 STOP = False
@@ -193,7 +194,8 @@ def current_price(asset: str, tickers: dict[str, dict[str, Any]]) -> float:
 
 
 def choose_contract(asset: str, direction: str, price: float,
-                    products: list[dict[str, Any]], ticks: dict[str, dict[str, Any]]) -> dict[str, Any]:
+                    products: list[dict[str, Any]], ticks: dict[str, dict[str, Any]],
+                    selected_strike: float | None = None) -> dict[str, Any]:
     now = datetime.now(IST)
     expiring = [(expiry_value(p), p) for p in products]
     expiring = [(e, p) for e, p in expiring if e and e > now]
@@ -211,19 +213,44 @@ def choose_contract(asset: str, direction: str, price: float,
         ticker = ticks.get(symbol, {})
         try:
             strike = float(product.get("strike_price"))
-            premium = float(ticker.get("close"))
+            premium_raw = ticker.get("close") or (ticker.get("quotes") or {}).get("best_bid")
+            premium = float(premium_raw)
         except (TypeError, ValueError):
             continue
-        is_otm = strike <= price * (1 - minimum_gap) if direction == "bullish" else strike >= price * (1 + minimum_gap)
-        if is_otm and premium > premium_floor and ticker.get("quotes", {}).get("best_bid") is not None:
+        is_otm = strike < price if direction == "bullish" else strike > price
+        is_automatic_distance_ok = (
+            strike <= price * (1 - minimum_gap) if direction == "bullish"
+            else strike >= price * (1 + minimum_gap)
+        )
+        if selected_strike is not None:
+            selected_and_otm = abs(strike - selected_strike) < 1e-9 and is_otm
+            if selected_and_otm and ticker.get("quotes", {}).get("best_bid") is not None:
+                candidates.append((abs(price - strike), product, ticker, strike, premium, expiry))
+        elif is_automatic_distance_ok and premium > premium_floor and ticker.get("quotes", {}).get("best_bid") is not None:
             candidates.append((abs(price - strike), product, ticker, strike, premium, expiry))
     if not candidates:
+        if selected_strike is not None:
+            raise RuntimeError(f"Selected {asset} strike {selected_strike:g} is not an available OTM {wanted} contract for the nearest expiry. Refresh the dashboard strike list or select Automatic.")
         raise RuntimeError(f"No nearest-expiry {asset} {wanted} contract is at least 1% OTM with last premium above {premium_floor:g}.")
-    # Farthest OTM contract whose last traded premium still clears the floor.
-    _, product, ticker, strike, premium, expiry = max(candidates, key=lambda row: row[0])
+    # Manual selection bypasses both the 1% gap and premium floor; automatic
+    # selection keeps the existing farther-OTM premium-filter behavior.
+    _, product, ticker, strike, premium, expiry = (
+        candidates[0] if selected_strike is not None
+        else max(candidates, key=lambda row: row[0])
+    )
     return {"asset": asset, "symbol": product["symbol"], "product_id": int(product["id"]),
             "contract_type": wanted, "strike": strike, "last_premium": premium,
             "expiry": expiry.isoformat(), "tick_size": str(product.get("tick_size", "0.01"))}
+
+
+def selected_strike(asset: str, direction: str) -> float | None:
+    try:
+        saved = json.loads(STRIKE_SELECTION_PATH.read_text(encoding="utf-8"))
+        key = "put" if direction == "bullish" else "call"
+        value = (saved.get(asset) or {}).get(key)
+        return float(value) if value not in (None, "") else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
 
 
 def order(product: dict[str, Any], side: str, size: int, tag: str,
@@ -592,7 +619,8 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
         raise RuntimeError(f"Could not read completed {timeframe} EMA candles for {asset}.")
     latest = frame.iloc[-1]
     direction = "bullish" if float(latest.ema9) > float(latest.ema21) else "bearish"
-    option = choose_contract(asset, direction, spot, products, ticks)
+    manual_strike = selected_strike(asset, direction)
+    option = choose_contract(asset, direction, spot, products, ticks, manual_strike)
     status("OK", f"{asset}: {direction} EMA 9/21; selected {option['symbol']} at last premium {option['last_premium']}")
     state.setdefault("trades", {})[asset] = {
         "asset": asset, "direction": direction, "option": option, "lots": LOTS,
