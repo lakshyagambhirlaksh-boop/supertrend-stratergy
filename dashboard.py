@@ -45,7 +45,7 @@ HOST = os.getenv("DASHBOARD_HOST", "127.0.0.1")
 PORT = int(os.getenv("DASHBOARD_PORT", "8765"))
 SUPPORTED_SYMBOLS = ("BTC", "ETH")
 SUPPORTED_SEGMENTS = {",".join(c) for size in range(1, len(SUPPORTED_SYMBOLS) + 1) for c in combinations(SUPPORTED_SYMBOLS, size)}
-SUPPORTED_TIMEFRAMES = ("10m", "15m", "1h", "4h")
+SUPPORTED_TIMEFRAMES = ("10m", "15m", "30m", "1h", "4h")
 
 app = Flask(__name__)
 log = logging.getLogger("delta-options-ema-dashboard")
@@ -157,7 +157,7 @@ PAGE = r'''<!doctype html>
       <p id="live" class="note"></p>
       <div style="margin-top:18px">
         <label for="timeframe" class="label">EMA trend timeframe</label><br>
-        <select id="timeframe"><option value="10m">10 minutes</option><option value="15m">15 minutes</option><option value="1h">1 hour</option><option value="4h">4 hours</option></select>
+        <select id="timeframe"><option value="10m">10 minutes</option><option value="15m">15 minutes</option><option value="30m">30 minutes</option><option value="1h">1 hour</option><option value="4h">4 hours</option></select>
         <div class="label" style="margin-top:10px">Trading segments</div>
         <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:6px">
           <label><input id="selectAllSegments" type="checkbox" style="width:16px"> Select all</label>
@@ -1422,7 +1422,7 @@ def set_timeframe():
     body = request.get_json(silent=True) or {}
     timeframe = str(body.get("timeframe", "")).lower()
     if timeframe not in SUPPORTED_TIMEFRAMES:
-        return jsonify(error="Choose 10m, 15m, 1h or 4h."), 400
+        return jsonify(error="Choose 10m, 15m, 30m, 1h or 4h."), 400
     with state_lock:
         if strategy_requested_running or process_is_running():
             return jsonify(error="Stop the strategy before changing timeframe."), 409
@@ -1441,7 +1441,7 @@ def set_settings():
     except (TypeError, ValueError):
         return jsonify(error="Lot sizes must be whole numbers."), 400
     if timeframe not in SUPPORTED_TIMEFRAMES:
-        return jsonify(error="Choose 10m, 15m, 1h or 4h."), 400
+        return jsonify(error="Choose 10m, 15m, 30m, 1h or 4h."), 400
     if segment not in SUPPORTED_SEGMENTS:
         return jsonify(error="Choose BTC, ETH, or both."), 400
     if not (1 <= lots <= 10000):
@@ -1466,7 +1466,7 @@ def start():
     timeframe = str(body.get("timeframe", selected_timeframe)).lower()
     segment = str(body.get("segment", selected_segment)).upper()
     if timeframe not in SUPPORTED_TIMEFRAMES:
-        return jsonify(error="Choose 10m, 15m, 1h or 4h."), 400
+        return jsonify(error="Choose 10m, 15m, 30m, 1h or 4h."), 400
     if segment not in SUPPORTED_SEGMENTS:
         return jsonify(error="Choose BTC, ETH, or both."), 400
     try:

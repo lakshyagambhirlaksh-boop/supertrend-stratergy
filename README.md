@@ -4,7 +4,7 @@ The dashboard keeps the existing gold layout and controls BTC and ETH options wi
 
 ## Rules
 
-- Use completed candles on the selected 10m, 15m, 1h, or 4h timeframe for EMA 9/21.
+- Use completed candles on the selected 10m, 15m, 30m, 1h, or 4h timeframe for EMA 9/21.
 - Open at most one new option trade per asset each day, at or after 5:31 PM India time, using the selected timeframe's latest completed EMA 9/21 direction.
 - EMA 9 above EMA 21 is bullish: sell an OTM put. EMA 9 below EMA 21 is bearish: sell an OTM call.
 - Use the nearest live expiry. Automatic strike selection requires at least 1% OTM and last traded premium above $3 for ETH or $100 for BTC. The dashboard can instead save a manual OTM put strike for bullish trend and/or OTM call strike for bearish trend; a manually selected strike bypasses both the 1% distance and premium minimum. Manual selections apply to the next new entry, do not change open positions, and are rechecked against the live underlying and nearest expiry before order placement.

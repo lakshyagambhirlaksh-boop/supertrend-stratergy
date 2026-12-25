@@ -26,7 +26,7 @@ API_KEY = os.getenv("DELTA_API_KEY", "").strip()
 API_SECRET = os.getenv("DELTA_API_SECRET", "").strip()
 LIVE = os.getenv("ENABLE_LIVE_TRADING", "false").lower() == "true"
 LIVE_TRADING = LIVE  # Dashboard compatibility name.
-TF_SECONDS = {"10m": 600, "15m": 900, "1h": 3600, "4h": 14400}
+TF_SECONDS = {"10m": 600, "15m": 900, "30m": 1800, "1h": 3600, "4h": 14400}
 TIMEFRAME = os.getenv("TIMEFRAME", "1h").lower()
 SYMBOLS = tuple(x.strip().upper() for x in os.getenv("TRADE_SYMBOLS", "BTC,ETH").split(",") if x.strip())
 LOTS = int(os.getenv("LOTS_PER_SEGMENT", "1"))
@@ -918,7 +918,7 @@ def asset_loop(asset: str, state: dict[str, Any]) -> None:
 
 def main() -> None:
     if TIMEFRAME not in TF_SECONDS:
-        raise ValueError("TIMEFRAME must be 10m, 15m, 1h or 4h.")
+        raise ValueError("TIMEFRAME must be 10m, 15m, 30m, 1h or 4h.")
     if any(s not in ("BTC", "ETH") for s in SYMBOLS) or not SYMBOLS:
         raise ValueError("TRADE_SYMBOLS can contain BTC and/or ETH only.")
     if LOTS < 1:
