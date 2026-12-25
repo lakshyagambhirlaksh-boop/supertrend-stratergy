@@ -295,18 +295,17 @@ async function refresh() {
     } else {
       const staleTradeNote = d.trade_activity_error
         ? `<p class="note">Trade history refresh is retrying. Showing the last successful update.</p>` : '';
-      $('tradeActivity').innerHTML = `${staleTradeNote}<table class="activity-table"><thead><tr><th>Time (IST)</th><th>Segment</th><th>Entry</th><th>Side</th><th>Maker/Taker</th><th>Reason</th><th>Entry price</th><th>Exit price</th><th>Realized P&amp;L</th></tr></thead><tbody>${tradeRows.map(t => {
+      $('tradeActivity').innerHTML = `${staleTradeNote}<table class="activity-table"><thead><tr><th>Time (IST)</th><th>Segment</th><th>Entry</th><th>Side</th><th>Reason</th><th>Entry price</th><th>Exit price</th><th>Realized P&amp;L</th></tr></thead><tbody>${tradeRows.map(t => {
         const stopHit = String(t.event).includes('SL HIT');
         const isExit = stopHit || String(t.event).includes('EXIT') || String(t.event).includes('CLOSE');
         const side = String(t.event).includes('LONG') ? 'LONG' : String(t.event).includes('SHORT') ? 'SHORT' : 'â€”';
         const pnl = t.realized_pnl === null || t.realized_pnl === undefined ? 'â€”' : formatActivityPnl(t.realized_pnl, t.currency);
-        const liquidityRole = ['maker', 'taker'].includes(String(t.role).toLowerCase()) ? String(t.role).toUpperCase() : 'Unknown';
-        return `<tr><td>${escapeHtml(t.time)}</td><td>${escapeHtml(t.symbol)}</td><td class="${isExit ? 'activity-exit' : 'activity-entry'}">${stopHit ? 'SL HIT' : isExit ? 'CLOSE' : 'OPEN'}</td><td>${side}</td><td>${liquidityRole}</td><td>${t.entry_price == null ? 'â€”' : formatPrice(t.entry_price)}</td><td>${t.exit_price == null ? 'â€”' : formatPrice(t.exit_price)}</td><td>${escapeHtml(pnl)}</td></tr>`;
+        return `<tr><td>${escapeHtml(t.time)}</td><td>${escapeHtml(t.symbol)}</td><td class="${isExit ? 'activity-exit' : 'activity-entry'}">${stopHit ? 'SL HIT' : isExit ? 'CLOSE' : 'OPEN'}</td><td>${side}</td><td>${t.entry_price == null ? 'â€”' : formatPrice(t.entry_price)}</td><td>${t.exit_price == null ? 'â€”' : formatPrice(t.exit_price)}</td><td>${escapeHtml(pnl)}</td></tr>`;
       }).join('')}</tbody></table>`;
       $('tradeActivity').querySelectorAll('tbody tr').forEach((row, index) => {
         const reasonCell = document.createElement('td');
         reasonCell.textContent = tradeRows[index].reason || 'Reason unavailable';
-        row.insertBefore(reasonCell, row.children[5]);
+        row.insertBefore(reasonCell, row.children[4]);
       });
     }
   } catch (e) { $('status').textContent = 'Dashboard connection error'; $('status').className='state error'; }
@@ -837,7 +836,6 @@ def summarize_fills(
                 "symbol": symbol,
                 "event": event,
                 "reason": row_reason,
-                "role": str(fill.get("role") or "unknown").lower(),
                 "entry_price": entry,
                 "exit_price": exit_price,
                 "realized_pnl": pnl,
