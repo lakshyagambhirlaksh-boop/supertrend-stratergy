@@ -299,15 +299,16 @@ def choose_contract(asset: str, direction: str, price: float,
             else strike >= price * (1 + minimum_gap)
         )
         if selected_strike is not None:
-            if is_otm and ticker.get("quotes", {}).get("best_bid") is not None:
-                candidates.append((abs(strike - selected_strike), abs(price - strike),
-                                   product, hedge_product, ticker, strike, premium, expiry))
+            if (abs(strike - selected_strike) < 1e-9 and is_otm and
+                    ticker.get("quotes", {}).get("best_bid") is not None):
+                candidates.append((0.0, abs(price - strike), product, hedge_product,
+                                   ticker, strike, premium, expiry))
         elif is_automatic_distance_ok and premium > premium_floor and ticker.get("quotes", {}).get("best_bid") is not None:
             candidates.append((abs(price - strike), abs(price - strike), product,
                                hedge_product, ticker, strike, premium, expiry))
     if not candidates:
         if selected_strike is not None:
-            raise RuntimeError(f"No OTM {asset} strike is available in both the selected sale expiry and its following expiry near selected strike {selected_strike:g}.")
+            raise RuntimeError(f"The selected {asset} strike {selected_strike:g} is not an OTM contract with a live quote and same-strike hedge in the selected sale expiry and following expiry; no different strike was substituted.")
         raise RuntimeError(f"No {asset} {wanted} strike is available in the selected sale expiry and its following hedge expiry with at least 1% OTM distance and premium above {premium_floor:g}.")
     # Manual selection bypasses both the 1% gap and premium floor; automatic
     # selection keeps the existing farther-OTM premium-filter behavior.
@@ -327,17 +328,18 @@ def choose_contract(asset: str, direction: str, price: float,
     return option, hedge
 
 
-def selected_strike(asset: str, direction: str) -> float | None:
+def selected_manual_option(asset: str) -> tuple[str, float] | None:
     try:
         saved = json.loads(STRIKE_SELECTION_PATH.read_text(encoding="utf-8"))
-        key = "put" if direction == "bullish" else "call"
         row = saved.get(asset) or {}
         if "kind" in row:
-            value = row.get("strike") if row.get("kind") == key else None
+            kind = row.get("kind")
+            value = row.get("strike")
         else:
             # Accept the old two-selector file until the dashboard saves the new choice.
-            value = row.get(key)
-        return float(value) if value not in (None, "") else None
+            kind = "put" if row.get("put") not in (None, "") else "call"
+            value = row.get(kind)
+        return (str(kind), float(value)) if kind in ("put", "call") and value not in (None, "") else None
     except (OSError, ValueError, TypeError, AttributeError):
         return None
 
@@ -870,16 +872,21 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
         status("OK", f"{asset}: today’s 5:31 PM IST entry has already been submitted.")
         return
     latest = frame.iloc[-1]
-    direction = "bullish" if float(latest.ema9) > float(latest.ema21) else "bearish"
-    manual_strike = selected_strike(asset, direction)
+    ema_direction = "bullish" if float(latest.ema9) > float(latest.ema21) else "bearish"
+    manual_option = selected_manual_option(asset)
+    if manual_option:
+        manual_kind, manual_strike = manual_option
+        direction = "bullish" if manual_kind == "put" else "bearish"
+    else:
+        manual_kind, manual_strike = None, None
+        direction = ema_direction
     sale_expiry = selected_sale_expiry(asset)
     option, hedge_option = choose_contract(asset, direction, spot, products, ticks,
                                            manual_strike, sale_expiry)
-    adjustment = (
-        f"; requested {manual_strike:g} was unavailable in both expiries, using nearest shared OTM strike {option['strike']:g}"
-        if manual_strike is not None and abs(manual_strike - float(option["strike"])) > 1e-9 else ""
-    )
-    status("OK", f"{asset}: {direction} EMA 9/21; selected {option['symbol']} at last premium {option['last_premium']}{adjustment}")
+    if manual_option:
+        status("OK", f"{asset}: manual {manual_kind.upper()} strike {manual_strike:g} selected; using exact {option['symbol']} regardless of EMA direction ({ema_direction}).")
+    else:
+        status("OK", f"{asset}: {ema_direction} EMA 9/21; selected {option['symbol']} at last premium {option['last_premium']}")
     state.setdefault("trades", {})[asset] = {
         "asset": asset, "direction": direction, "option": option, "lots": LOTS,
         "hedge_option": hedge_option, "hedge_option_type": hedge_option["contract_type"],
