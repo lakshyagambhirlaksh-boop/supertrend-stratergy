@@ -123,6 +123,13 @@ PAGE = r'''<!doctype html>
     .position-main { display:flex; flex-direction:column; gap:2px; } .risk-detail { color:var(--muted); font-size:14px; }
     .connection-card { grid-column:1/-1; } .connection-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:18px; margin-top:12px; }
     .connection-value { font-weight:750; font-size:18px; margin-top:4px; overflow-wrap:anywhere; }
+    .trend-status { display:flex; gap:9px; flex-wrap:wrap; margin-top:12px; }
+    .trend-badge { min-width:225px; padding:10px 12px; border:2px solid var(--line); border-radius:9px; background:#fffdf5; display:flex; flex-direction:column; gap:2px; }
+    .trend-badge strong { font-size:16px; font-weight:800; letter-spacing:.25px; }
+    .trend-badge span { color:var(--muted); font-size:12px; font-variant-numeric:tabular-nums; }
+    .trend-bullish { border-color:#13845a; background:#e4f5e9; color:#075d40; }
+    .trend-bearish { border-color:#c62848; background:#fff0ed; color:#971b35; }
+    .trend-neutral { border-color:var(--line); color:var(--muted); }
     .pending-order { color:#8b5a00; font-size:12px; font-weight:700; }
     select,button,input { font:inherit; border-radius:9px; padding:10px 13px; border:1px solid var(--line); color:var(--text); background:#fffafd; }
     select { min-width:150px; } input { width:100px; } #lotsPerSegment { appearance:textfield; -moz-appearance:textfield; } #lotsPerSegment::-webkit-inner-spin-button,#lotsPerSegment::-webkit-outer-spin-button { -webkit-appearance:none; margin:0; } button { cursor:pointer; font-weight:650; } button:disabled,select:disabled,input:disabled { opacity:.45; cursor:not-allowed; }
@@ -165,7 +172,7 @@ PAGE = r'''<!doctype html>
           <p id="strikeSelectionSummary" class="note">Click a BTC or ETH call/put selector to fetch its live OTM strikes.</p>
         </div>
         <p id="segmentSummary" class="note">Selected segments apply the next time you start the strategy.</p>
-        <div id="trendStatus" class="note">EMA trend: waiting for Delta candles.</div>
+        <div id="trendStatus" class="trend-status"><div class="trend-badge trend-neutral"><strong>EMA trend</strong><span>Waiting for completed Delta candles.</span></div></div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin:12px 0">
           <label id="lotsField" class="label">Lots for each selected segment<br><input id="lotsPerSegment" type="number" min="1" max="10000" step="1" value="1"></label>
         </div>
@@ -239,9 +246,13 @@ async function refresh() {
     updateLotSummary();
     updateLotVisibility();
     const trendRows = Object.entries(d.trends || {});
-    $('trendStatus').textContent = trendRows.length
-      ? 'EMA trend: ' + trendRows.map(([asset, t]) => `${asset} ${String(t.direction || 'unknown').toUpperCase()} Â· EMA 9 ${formatPrice(t.ema9)} / EMA 21 ${formatPrice(t.ema21)}`).join(' | ')
-      : 'EMA trend: waiting for the strategy to read completed candles.';
+    $('trendStatus').innerHTML = trendRows.length
+      ? trendRows.map(([asset, t]) => {
+          const direction = String(t.direction || 'unknown').toUpperCase();
+          const trendClass = direction === 'BULLISH' ? 'trend-bullish' : direction === 'BEARISH' ? 'trend-bearish' : 'trend-neutral';
+          return `<div class="trend-badge ${trendClass}"><strong>${escapeHtml(asset)} · ${escapeHtml(direction)}</strong><span>EMA 9 ${formatPrice(t.ema9)} / EMA 21 ${formatPrice(t.ema21)}</span></div>`;
+        }).join('')
+      : '<div class="trend-badge trend-neutral"><strong>EMA trend</strong><span>Waiting for the strategy to read completed candles.</span></div>';
     if (d.positions_error) $('positions').innerHTML = `<p class="error">Could not read Delta positions: ${escapeHtml(d.positions_error)}</p>`;
     else {
       const openPositions = d.positions.filter(p => Number(p.size) !== 0 && p.phase !== 'entry_pending' && p.confirmed_open !== false);
