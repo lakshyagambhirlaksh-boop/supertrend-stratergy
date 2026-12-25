@@ -530,21 +530,80 @@ def hedge_stop_prices(asset: str, direction: str, strike: float) -> tuple[str, f
     return "sell", limit_price + gap, limit_price
 
 
+def live_position_size(product: dict[str, Any]) -> int:
+    if not product.get("product_id") or not product.get("symbol"):
+        raise RuntimeError("Position check is missing Delta product details.")
+    payload = request_api("GET", "/v2/positions/margined",
+                          {"product_ids": str(product["product_id"])}, auth=True)
+    position = next((row for row in (payload.get("result") or [])
+                     if str(row.get("product_symbol")) == str(product["symbol"])), None)
+    return int(float((position or {}).get("size", 0) or 0))
+
+
 def close_expiry_position(product: dict[str, Any], asset: str, tag: str,
                           state: dict[str, Any]) -> int:
     """Reduce-only market-close a live Delta position; return the remaining lots."""
     if not product.get("product_id") or not product.get("symbol"):
         raise RuntimeError(f"{asset}: expiry close is missing product details for {tag}.")
-    payload = request_api("GET", "/v2/positions/margined",
-                          {"product_ids": str(product["product_id"])}, auth=True)
-    position = next((row for row in (payload.get("result") or [])
-                     if str(row.get("product_symbol")) == str(product["symbol"])), None)
-    signed_size = int(float((position or {}).get("size", 0) or 0))
+    signed_size = live_position_size(product)
     if signed_size == 0:
         return 0
     execution = place_market_order(product, "buy" if signed_size < 0 else "sell",
                                    abs(signed_size), tag, state)
     return max(0, abs(signed_size) - int(execution["filled_size"]))
+
+
+def reconcile_manually_closed_trade(asset: str, trade: dict[str, Any],
+                                   state: dict[str, Any]) -> bool:
+    """Clear stale bot state after its short option was closed directly on Delta."""
+    if trade.get("phase") == "entry_pending":
+        return False
+    if live_position_size(trade.get("option") or {}) != 0:
+        return False
+
+    status("OK", f"{asset}: Delta shows the short option was closed outside the bot; clearing the old trade and any remaining hedge legs.")
+    trade["phase"] = "external_close_pending"
+    save_state(state)
+    stop = trade.get("hedge_stop_order")
+    if stop:
+        try:
+            stop_state = str(stop.get("state", "")).lower()
+            if stop_state not in ("closed", "cancelled", "rejected", "expired"):
+                cancel(stop)
+                stop.update(get_order(stop["id"], order_product_id(stop)))
+                stop["order_type"] = "stop_limit_order"
+            trade["future_filled_size"] = max(
+                int(trade.get("future_filled_size", 0)), stop_filled_size(stop))
+            if str(stop.get("state", "")).lower() not in ("closed", "cancelled", "rejected", "expired"):
+                status("RETRYING", f"{asset}: waiting for Delta to confirm cancellation of its old futures stop.")
+                return True
+        except Exception:
+            log.exception("Could not cancel %s futures stop after external option close.", asset)
+            status("RETRYING", f"{asset}: retrying cancellation of the old futures stop.")
+            return True
+
+    errors = []
+    for key in ("future", "hedge_option"):
+        product = trade.get(key)
+        if not product:
+            continue
+        try:
+            remaining = close_expiry_position(product, asset, f"external-close-{asset}-{key}", state)
+            if remaining == 0:
+                trade[key] = None
+            else:
+                errors.append(f"{key} has {remaining} lots remaining")
+        except Exception as exc:
+            errors.append(f"{key}: {exc}")
+            log.exception("Could not close %s after external option close.", key)
+    if errors:
+        save_state(state)
+        status("RETRYING", f"{asset}: retrying cleanup after manual close ({'; '.join(errors)}).")
+        return True
+    state.setdefault("trades", {}).pop(asset, None)
+    save_state(state)
+    status("OK", f"{asset}: manually closed trade reconciled; no stale option or hedge remains in bot state.")
+    return True
 
 
 def close_expiry_hedge_legs(asset: str, trade: dict[str, Any], state: dict[str, Any]) -> bool:
@@ -656,6 +715,8 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
     products, ticks = get_products_and_tickers(asset)
     spot = current_price(asset, ticks)
     if trade:
+        if reconcile_manually_closed_trade(asset, trade, state):
+            return
         if trade.get("phase") == "closed_externally":
             now = datetime.now(IST)
             after_expiry_open = (now.hour, now.minute) >= (17, 31)
