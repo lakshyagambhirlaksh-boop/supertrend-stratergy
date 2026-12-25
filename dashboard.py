@@ -988,23 +988,41 @@ def live_otm_strikes(asset: str) -> dict[str, Any]:
     expiring = [(expiry, product) for expiry, product in expiring if expiry and expiry > now]
     if not expiring:
         raise RuntimeError(f"Delta returned no live option expiries for {asset}.")
-    nearest = min(expiry for expiry, _ in expiring)
+    nearest_date = min(expiry.date() for expiry, _ in expiring)
+    later_dates = [expiry.date() for expiry, _ in expiring if expiry.date() > nearest_date]
+    if not later_dates:
+        raise RuntimeError(f"Delta returned no next-expiry hedge contracts for {asset}.")
+    next_date = min(later_dates)
+    nearest = min(expiry for expiry, _ in expiring if expiry.date() == nearest_date)
+    next_call_strikes: set[float] = set()
+    next_put_strikes: set[float] = set()
+    for expiry, product in expiring:
+        if expiry.date() != next_date:
+            continue
+        try:
+            strike = float(product.get("strike_price"))
+        except (TypeError, ValueError):
+            continue
+        if product.get("contract_type") == "call_options":
+            next_call_strikes.add(strike)
+        elif product.get("contract_type") == "put_options":
+            next_put_strikes.add(strike)
     puts: set[float] = set()
     calls: set[float] = set()
     for expiry, product in expiring:
-        if expiry.date() != nearest.date():
+        if expiry.date() != nearest_date:
             continue
         try:
             strike = float(product.get("strike_price"))
         except (TypeError, ValueError):
             continue
         kind = product.get("contract_type")
-        if kind == "put_options" and strike < spot:
+        if kind == "put_options" and strike < spot and strike in next_call_strikes:
             puts.add(strike)
-        elif kind == "call_options" and strike > spot:
+        elif kind == "call_options" and strike > spot and strike in next_put_strikes:
             calls.add(strike)
     if not puts and not calls:
-        raise RuntimeError(f"Delta returned no out-of-the-money strikes for {asset}'s nearest expiry.")
+        raise RuntimeError(f"Delta returned no OTM strikes shared by the nearest and next expiry for {asset}.")
     return {
         "spot": spot,
         "expiry": nearest.isoformat(),

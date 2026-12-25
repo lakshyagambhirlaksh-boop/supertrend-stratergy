@@ -217,19 +217,34 @@ def current_price(asset: str, tickers: dict[str, dict[str, Any]]) -> float:
 
 def choose_contract(asset: str, direction: str, price: float,
                     products: list[dict[str, Any]], ticks: dict[str, dict[str, Any]],
-                    selected_strike: float | None = None) -> dict[str, Any]:
+                    selected_strike: float | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
     now = datetime.now(IST)
     expiring = [(expiry_value(p), p) for p in products]
     expiring = [(e, p) for e, p in expiring if e and e > now]
     if not expiring:
         raise RuntimeError(f"No live {asset} option expiry was returned by Delta.")
-    nearest = min(e for e, _ in expiring)
+    nearest_date = min(e.date() for e, _ in expiring)
+    later_dates = [e.date() for e, _ in expiring if e.date() > nearest_date]
+    if not later_dates:
+        raise RuntimeError(f"Delta has no next expiry for the {asset} hedge; no option will be sold.")
+    next_date = min(later_dates)
+    nearest = min(e for e, _ in expiring if e.date() == nearest_date)
     premium_floor = 100.0 if asset == "BTC" else 3.0
     wanted = "put_options" if direction == "bullish" else "call_options"
+    hedge_type = "call_options" if wanted == "put_options" else "put_options"
+    next_expiry = min(e for e, _ in expiring if e.date() == next_date)
+    next_expiry_by_strike: dict[float, dict[str, Any]] = {}
+    for expiry, product in expiring:
+        if expiry.date() != next_date or product.get("contract_type") != hedge_type:
+            continue
+        try:
+            next_expiry_by_strike[float(product.get("strike_price"))] = product
+        except (TypeError, ValueError):
+            continue
     minimum_gap = 0.01
     candidates = []
     for expiry, product in expiring:
-        if expiry.date() != nearest.date() or product.get("contract_type") != wanted:
+        if expiry.date() != nearest_date or product.get("contract_type") != wanted:
             continue
         symbol = str(product.get("symbol", ""))
         ticker = ticks.get(symbol, {})
@@ -239,31 +254,41 @@ def choose_contract(asset: str, direction: str, price: float,
             premium = float(premium_raw)
         except (TypeError, ValueError):
             continue
+        hedge_product = next_expiry_by_strike.get(strike)
+        if hedge_product is None:
+            continue
         is_otm = strike < price if direction == "bullish" else strike > price
         is_automatic_distance_ok = (
             strike <= price * (1 - minimum_gap) if direction == "bullish"
             else strike >= price * (1 + minimum_gap)
         )
         if selected_strike is not None:
-            selected_and_otm = abs(strike - selected_strike) < 1e-9 and is_otm
-            if selected_and_otm and ticker.get("quotes", {}).get("best_bid") is not None:
-                candidates.append((abs(price - strike), product, ticker, strike, premium, expiry))
+            if is_otm and ticker.get("quotes", {}).get("best_bid") is not None:
+                candidates.append((abs(strike - selected_strike), abs(price - strike),
+                                   product, hedge_product, ticker, strike, premium, expiry))
         elif is_automatic_distance_ok and premium > premium_floor and ticker.get("quotes", {}).get("best_bid") is not None:
-            candidates.append((abs(price - strike), product, ticker, strike, premium, expiry))
+            candidates.append((abs(price - strike), abs(price - strike), product,
+                               hedge_product, ticker, strike, premium, expiry))
     if not candidates:
         if selected_strike is not None:
-            raise RuntimeError(f"Selected {asset} strike {selected_strike:g} is not an available OTM {wanted} contract for the nearest expiry. Refresh the dashboard strike list or select Automatic.")
-        raise RuntimeError(f"No nearest-expiry {asset} {wanted} contract is at least 1% OTM with last premium above {premium_floor:g}.")
+            raise RuntimeError(f"No OTM {asset} strike is available in both the nearest sale expiry and next hedge expiry near selected strike {selected_strike:g}.")
+        raise RuntimeError(f"No {asset} {wanted} strike is available in both expiries with at least 1% OTM distance and premium above {premium_floor:g}.")
     # Manual selection bypasses both the 1% gap and premium floor; automatic
     # selection keeps the existing farther-OTM premium-filter behavior.
-    _, product, ticker, strike, premium, expiry = (
-        candidates[0] if selected_strike is not None
+    _, _, product, hedge_product, ticker, strike, premium, expiry = (
+        min(candidates, key=lambda row: (row[0], row[1])) if selected_strike is not None
         else max(candidates, key=lambda row: row[0])
     )
-    return {"asset": asset, "symbol": product["symbol"], "product_id": int(product["id"]),
-            "contract_type": wanted, "strike": strike, "last_premium": premium,
-            "expiry": expiry.isoformat(), "tick_size": str(product.get("tick_size", "0.01")),
-            "contract_value": str(product.get("contract_value", ""))}
+    option = {"asset": asset, "symbol": product["symbol"], "product_id": int(product["id"]),
+              "contract_type": wanted, "strike": strike, "last_premium": premium,
+              "expiry": expiry.isoformat(), "tick_size": str(product.get("tick_size", "0.01")),
+              "contract_value": str(product.get("contract_value", ""))}
+    hedge = {"asset": asset, "symbol": hedge_product["symbol"],
+             "product_id": int(hedge_product["id"]), "contract_type": hedge_type,
+             "strike": strike, "expiry": next_expiry.isoformat(),
+             "tick_size": str(hedge_product.get("tick_size", "0.01")),
+             "contract_value": str(hedge_product.get("contract_value", ""))}
+    return option, hedge
 
 
 def selected_strike(asset: str, direction: str) -> float | None:
@@ -385,33 +410,31 @@ def future_product(asset: str) -> dict[str, Any]:
 
 def option_hedge_product(asset: str, option_type: str, strike: float,
                          expiry: datetime) -> dict[str, Any]:
+    """Resolve an exact-strike option hedge at the next expiry for saved trades."""
     products, _ = get_products_and_tickers(asset)
-    next_expiries = [
-        e for p in products
-        if (e := expiry_value(p)) is not None and e.date() > expiry.date()
-    ]
-    if not next_expiries:
-        raise RuntimeError(f"Delta has no option expiry after {expiry.date()} for {asset} hedge.")
-    next_expiry = min(next_expiries)
-    matches = []
-    for p in products:
-        e = expiry_value(p)
-        if not e or e.date() != next_expiry.date() or p.get("contract_type") != option_type:
-            continue
+    next_dates = [e.date() for p in products
+                  if (e := expiry_value(p)) is not None and e.date() > expiry.date()]
+    if not next_dates:
+        raise RuntimeError(f"Delta has no next expiry for the {asset} option hedge.")
+    next_date = min(next_dates)
+    match = None
+    for product in products:
+        product_expiry = expiry_value(product)
         try:
-            same_strike = abs(float(p.get("strike_price")) - strike) < 1e-9
+            same_strike = abs(float(product.get("strike_price")) - strike) < 1e-9
         except (TypeError, ValueError):
             same_strike = False
-        if same_strike:
-            matches.append(p)
-    if not matches:
-        raise RuntimeError(f"Delta has no same-expiry, same-strike {option_type} hedge for {asset}.")
-    p = matches[0]
-    return {"symbol": p["symbol"], "product_id": int(p["id"]),
-            "tick_size": str(p.get("tick_size", "0.01")),
-            "contract_type": str(p.get("contract_type", "perpetual_futures")),
-            "expiry": next_expiry.isoformat(), "strike": strike,
-            "contract_value": str(p.get("contract_value", ""))}
+        if (product_expiry and product_expiry.date() == next_date
+                and product.get("contract_type") == option_type and same_strike):
+            match = product
+            break
+    if match is None:
+        raise RuntimeError(f"The saved {asset} sale strike {strike:g} has no matching next-expiry hedge; futures stop was not placed.")
+    next_expiry = expiry_value(match)
+    return {"asset": asset, "symbol": match["symbol"], "product_id": int(match["id"]),
+            "tick_size": str(match.get("tick_size", "0.01")),
+            "contract_type": option_type, "expiry": next_expiry.isoformat(),
+            "strike": strike, "contract_value": str(match.get("contract_value", ""))}
 
 
 def stop_filled_size(order_info: dict[str, Any]) -> int:
@@ -724,9 +747,14 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                 filled_at = filled_at.replace(tzinfo=IST)
             if (datetime.now(IST) - filled_at).total_seconds() >= 10:
                 future = future_product(asset)
-                opposite_type = "call_options" if trade["direction"] == "bullish" else "put_options"
-                hedge_option = option_hedge_product(asset, opposite_type,
-                                                    float(trade["option"]["strike"]), expiry)
+                hedge_option = trade.get("hedge_option")
+                if not hedge_option:
+                    opposite_type = "call_options" if trade["direction"] == "bullish" else "put_options"
+                    hedge_option = option_hedge_product(
+                        asset, opposite_type, float(trade["option"]["strike"]), expiry
+                    )
+                    trade["hedge_option"] = hedge_option
+                opposite_type = hedge_option["contract_type"]
                 future_side, stop_price, limit_price = hedge_stop_prices(
                     asset, trade["direction"], float(trade["option"]["strike"]))
                 trade.update({"future": future, "future_side": future_side,
@@ -754,10 +782,15 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
     latest = frame.iloc[-1]
     direction = "bullish" if float(latest.ema9) > float(latest.ema21) else "bearish"
     manual_strike = selected_strike(asset, direction)
-    option = choose_contract(asset, direction, spot, products, ticks, manual_strike)
-    status("OK", f"{asset}: {direction} EMA 9/21; selected {option['symbol']} at last premium {option['last_premium']}")
+    option, hedge_option = choose_contract(asset, direction, spot, products, ticks, manual_strike)
+    adjustment = (
+        f"; requested {manual_strike:g} was unavailable in both expiries, using nearest shared OTM strike {option['strike']:g}"
+        if manual_strike is not None and abs(manual_strike - float(option["strike"])) > 1e-9 else ""
+    )
+    status("OK", f"{asset}: {direction} EMA 9/21; selected {option['symbol']} at last premium {option['last_premium']}{adjustment}")
     state.setdefault("trades", {})[asset] = {
         "asset": asset, "direction": direction, "option": option, "lots": LOTS,
+        "hedge_option": hedge_option, "hedge_option_type": hedge_option["contract_type"],
         "entry_premium": option["last_premium"], "phase": "entry_pending",
         "created_at": datetime.now(IST).isoformat(),
     }
