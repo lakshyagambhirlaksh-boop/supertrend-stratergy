@@ -264,7 +264,6 @@ async function refresh() {
     if (d.positions_error) $('positions').innerHTML = `<p class="error">Could not read Delta positions: ${escapeHtml(d.positions_error)}</p>`;
     else {
       const openPositions = d.positions.filter(p => Number(p.size) !== 0 && p.phase !== 'entry_pending');
-      const pendingEntries = d.positions.filter(p => p.phase === 'entry_pending');
       $('positions').innerHTML = openPositions.length ? openPositions.map(p => {
       const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
       const strikeValue = Number(p.strike);
@@ -284,9 +283,6 @@ async function refresh() {
           }).join('<br>')}</div>` : '';
       return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="trade-summary-grid"><div class="trade-hedge"><div class="trade-hedge-label">Hedge</div><div class="trade-hedge-value">${escapeHtml(hedgeStatus)}</div></div><div class="trade-right"><div><div class="trade-field-label">Strike</div><div class="trade-field-value">${strikeText}</div></div><div><div class="trade-field-label">Entry price</div><div class="trade-field-value">${entryText}</div></div><div><div class="trade-field-label">Target</div><div class="trade-field-value">${riskTargetText}</div></div><div><div class="trade-field-label">Running P&amp;L (bid/ask)</div><div class="trade-field-value ${pnlClass}">${escapeHtml(pnlText)}</div></div></div>${hedgeLegs}</div></div>`;
       }).join('') : '<p class="note">No confirmed open strategy trades.</p>';
-      if (pendingEntries.length) {
-        $('positions').innerHTML += pendingEntries.map(p => `<p class="note">${escapeHtml(p.asset || p.symbol)} entry order is pending; no filled position is confirmed yet.</p>`).join('');
-      }
     }
     $('apiConnection').textContent = d.api_error ? 'DISCONNECTED' : 'CONNECTED';
     $('apiConnection').className = `connection-value ${d.api_error ? 'error' : 'on'}`;
