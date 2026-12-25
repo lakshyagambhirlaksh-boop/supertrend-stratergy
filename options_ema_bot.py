@@ -468,7 +468,7 @@ def refresh_hedge_stop(trade: dict[str, Any]) -> int:
 
 def hedge_stop_prices(asset: str, direction: str, strike: float) -> tuple[str, float, float]:
     """Return futures side, trigger, and limit. ETH gap is $1; BTC gap is $10."""
-    distance = 10 if asset == "ETH" else 100
+    distance = 7 if asset == "ETH" else 50
     gap = 1 if asset == "ETH" else 10
     if direction == "bearish":  # short call: buy futures if price rises toward strike
         limit_price = strike - distance
