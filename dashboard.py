@@ -193,7 +193,7 @@ PAGE = r'''<!doctype html>
     </section>
     <section class="card wide">
       <div class="label">Recent trade activity</div>
-      <p class="note">Latest Delta fills for the supported segments.</p>
+      <p class="note">Recent trades from this dashboard strategy.</p>
       <div id="tradeActivity" class="activity-table-wrap">Loading trade historyÃ¢â‚¬Â¦</div>
     </section>
   </div>
@@ -814,7 +814,7 @@ def summarize_fills(
             if event.startswith(("EXIT ", "SL HIT", "REVERSE: CLOSE")) and (
                 not row_reason or row_reason == "Reason not found in strategy log"
             ):
-                row_reason = "Manual close on Delta"
+                row_reason = "Dashboard strategy exit"
             activity.append({
                 "time": event_time,
                 "sort_time": event_epoch,
@@ -868,34 +868,36 @@ def get_recent_trade_activity() -> tuple[list[dict[str, Any]], str | None]:
             return list(trade_activity_cache["rows"]), trade_activity_cache["error"]
     try:
         fills = fetch_delta_history("/v2/fills")
-        fills = [fill for fill in fills if is_supported_history_fill(fill)]
+        history = fetch_delta_history("/v2/orders/history")
+        dashboard_order_ids: set[str] = set()
         stop_order_ids: set[str] = set()
         order_reasons: dict[str, str] = {}
-        try:
-            history = fetch_delta_history("/v2/orders/history")
-            for order in history:
-                order_id = order.get("id")
-                if order_id is None:
-                    continue
-                order_id = str(order_id)
-                if order.get("stop_order_type") == "stop_loss_order":
-                    stop_order_ids.add(order_id)
-                    continue
-                client_id = str(order.get("client_order_id", "")).lower()
-                if client_id.startswith("manualclose-"):
-                    order_reasons[order_id] = "Manual dashboard close"
-                elif client_id.startswith("optbot-entry-"):
-                    order_reasons[order_id] = "EMA 9/21 option entry"
-                elif client_id.startswith("optbot-target-"):
-                    order_reasons[order_id] = "80% option premium decay target"
-                elif client_id.startswith("optbot-hedge-option-"):
-                    order_reasons[order_id] = "Futures hedge protection"
-                elif client_id.startswith("optbot-"):
-                    order_reasons[order_id] = "Automated strategy order"
-                elif bool(order.get("reduce_only")):
-                    order_reasons[order_id] = "Manual close on Delta"
-        except Exception:
-            log.exception("Could not read Delta order history to classify stop-loss fills")
+        for order in history:
+            order_id = order.get("id")
+            if order_id is None:
+                continue
+            order_id = str(order_id)
+            client_id = str(order.get("client_order_id", "")).lower()
+            if not (client_id.startswith("optbot-") or client_id.startswith("manualclose-")):
+                continue
+            dashboard_order_ids.add(order_id)
+            if order.get("stop_order_type") == "stop_loss_order":
+                stop_order_ids.add(order_id)
+            if client_id.startswith("manualclose-"):
+                order_reasons[order_id] = "Manual dashboard close"
+            elif client_id.startswith("optbot-entry-"):
+                order_reasons[order_id] = "EMA 9/21 option entry"
+            elif client_id.startswith("optbot-target-"):
+                order_reasons[order_id] = "80% option premium decay target"
+            elif client_id.startswith("optbot-hedge-option-"):
+                order_reasons[order_id] = "Futures hedge protection"
+            else:
+                order_reasons[order_id] = "Automated strategy order"
+        fills = [
+            fill for fill in fills
+            if is_supported_history_fill(fill)
+            and str(fill.get("order_id", "")) in dashboard_order_ids
+        ]
         rows = summarize_fills(
             fills, stop_order_ids, order_reasons,
             read_strategy_reason_events(),
