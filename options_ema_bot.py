@@ -295,7 +295,12 @@ def selected_strike(asset: str, direction: str) -> float | None:
     try:
         saved = json.loads(STRIKE_SELECTION_PATH.read_text(encoding="utf-8"))
         key = "put" if direction == "bullish" else "call"
-        value = (saved.get(asset) or {}).get(key)
+        row = saved.get(asset) or {}
+        if "kind" in row:
+            value = row.get("strike") if row.get("kind") == key else None
+        else:
+            # Accept the old two-selector file until the dashboard saves the new choice.
+            value = row.get(key)
         return float(value) if value not in (None, "") else None
     except (OSError, ValueError, TypeError, AttributeError):
         return None

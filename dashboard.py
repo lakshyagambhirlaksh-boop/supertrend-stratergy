@@ -115,7 +115,7 @@ PAGE = r'''<!doctype html>
     .trade-field-value { font-weight:700; overflow-wrap:anywhere; }
     .trade-legs { grid-column:1/-1; margin-top:4px; padding-top:9px; border-top:1px solid var(--line); color:var(--muted); font-size:13px; }
     .strike-selection { margin-top:16px; padding:12px; border:1px solid var(--line); border-radius:10px; background:#fffdf5; }
-    .strike-selection-row { display:grid; grid-template-columns:55px repeat(2,minmax(0,1fr)) auto; gap:8px; align-items:center; margin-top:8px; }
+    .strike-selection-row { display:grid; grid-template-columns:55px minmax(0,1fr) auto; gap:8px; align-items:center; margin-top:8px; }
     .strike-selection-row select { width:100%; min-width:0; }
     .pnl-positive { color:#07804b; font-weight:700; } .pnl-negative { color:#d21f3c; font-weight:700; } .pnl-flat { color:var(--muted); font-weight:700; }
     .close-trade.close-long { background:#c62848; border-color:#c62848; } .close-trade.close-long:hover { background:#a51f3b; }
@@ -167,9 +167,9 @@ PAGE = r'''<!doctype html>
         <button id="submitSegments" onclick="submitSegments()">Submit segments</button>
         <div class="strike-selection">
           <div class="label">Manual option strike selection (OTM only)</div>
-          <div class="strike-selection-row"><strong>BTC</strong><select id="BTC-put-strike" aria-label="BTC bullish put strike" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')"><option value="AUTO">Put: automatic</option></select><select id="BTC-call-strike" aria-label="BTC bearish call strike" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')"><option value="AUTO">Call: automatic</option></select><button id="BTC-save-strikes" onclick="saveStrikeSelection('BTC')">Save BTC</button></div>
-          <div class="strike-selection-row"><strong>ETH</strong><select id="ETH-put-strike" aria-label="ETH bullish put strike" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')"><option value="AUTO">Put: automatic</option></select><select id="ETH-call-strike" aria-label="ETH bearish call strike" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')"><option value="AUTO">Call: automatic</option></select><button id="ETH-save-strikes" onclick="saveStrikeSelection('ETH')">Save ETH</button></div>
-          <p id="strikeSelectionSummary" class="note">Click a BTC or ETH call/put selector to fetch its live OTM strikes.</p>
+          <div class="strike-selection-row"><strong>BTC</strong><select id="BTC-strike" aria-label="BTC manual OTM option strike or automatic" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')"><option value="AUTO">Automatic selection</option></select><button id="BTC-save-strike" onclick="saveStrikeSelection('BTC')">Save BTC</button></div>
+          <div class="strike-selection-row"><strong>ETH</strong><select id="ETH-strike" aria-label="ETH manual OTM option strike or automatic" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')"><option value="AUTO">Automatic selection</option></select><button id="ETH-save-strike" onclick="saveStrikeSelection('ETH')">Save ETH</button></div>
+          <p id="strikeSelectionSummary" class="note">Each coin has one selector: OTM put strikes, automatic selection, then OTM call strikes.</p>
         </div>
         <p id="segmentSummary" class="note"></p>
         <div id="trendStatus" class="trend-status"><div class="trend-badge trend-neutral"><strong>EMA trend</strong><span>Waiting for completed Delta candles.</span></div></div>
@@ -319,35 +319,39 @@ function selectedSymbols() {
   return ['BTC','ETH'].filter(symbol =>
     document.querySelector(`.segment-check[value="${symbol}"]`).checked);
 }
-function strikeSelectId(asset, optionType) { return `${asset}-${optionType}-strike`; }
-function setStrikeOptions(asset, optionType, strikes, selected) {
-  const select = $(strikeSelectId(asset, optionType));
-  const label = optionType === 'put' ? 'Put: automatic' : 'Call: automatic';
-  select.replaceChildren(new Option(label, 'AUTO'));
-  for (const strike of strikes) {
-    const value = String(strike);
-    select.add(new Option(`${optionType === 'put' ? 'P' : 'C'} ${formatPrice(strike)} USD · OTM`, value));
-  }
-  select.value = selected != null && [...select.options].some(option => option.value === String(selected))
-    ? String(selected) : 'AUTO';
+function strikeSelectId(asset) { return `${asset}-strike`; }
+function setStrikeOptions(asset, puts, calls, selected) {
+  const select = $(strikeSelectId(asset));
+  select.replaceChildren();
+  const putGroup = document.createElement('optgroup');
+  putGroup.label = 'OTM puts';
+  for (const strike of puts) putGroup.append(new Option(`P ${formatPrice(strike)} USD · OTM`, `put:${strike}`));
+  select.add(putGroup);
+  select.add(new Option('Automatic selection', 'AUTO'));
+  const callGroup = document.createElement('optgroup');
+  callGroup.label = 'OTM calls';
+  for (const strike of calls) callGroup.append(new Option(`C ${formatPrice(strike)} USD · OTM`, `call:${strike}`));
+  select.add(callGroup);
+  select.value = selected && [...select.options].some(option => option.value === selected)
+    ? selected : 'AUTO';
   select.disabled = false;
 }
 async function loadOtmStrikes(asset) {
   if (strikeChoicesLoaded[asset]) return true;
-  const putSelect = $(strikeSelectId(asset, 'put'));
-  const callSelect = $(strikeSelectId(asset, 'call'));
+  const select = $(strikeSelectId(asset));
   $('strikeSelectionSummary').className = 'note';
   $('strikeSelectionSummary').textContent = `Loading live ${asset} OTM strikesâ€¦`;
   try {
     const r = await fetch(`/api/otm-strikes?asset=${encodeURIComponent(asset)}`, {cache:'no-store'});
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || `Could not load ${asset} strikes.`);
-    const selectedPut = putSelect.value === 'AUTO' ? (putSelect.dataset.saved || d.selection?.put) : putSelect.value;
-    const selectedCall = callSelect.value === 'AUTO' ? (callSelect.dataset.saved || d.selection?.call) : callSelect.value;
-    setStrikeOptions(asset, 'put', d.puts || [], selectedPut);
-    setStrikeOptions(asset, 'call', d.calls || [], selectedCall);
+    const saved = d.selection || {};
+    const savedValue = saved.kind && saved.kind !== 'auto' && saved.strike != null
+      ? `${saved.kind}:${saved.strike}` : 'AUTO';
+    const selected = select.value !== 'AUTO' ? select.value : (select.dataset.saved || savedValue);
+    setStrikeOptions(asset, d.puts || [], d.calls || [], selected);
     strikeChoicesLoaded[asset] = true;
-    $('strikeSelectionSummary').textContent = `${asset}: spot ${formatPrice(d.spot)} USD · nearest expiry ${d.expiry}. Only currently OTM strikes are listed.`;
+    $('strikeSelectionSummary').textContent = `${asset}: spot ${formatPrice(d.spot)} USD · nearest expiry ${d.expiry}. Put and call choices are shared with the next expiry.`;
     return true;
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
@@ -369,8 +373,8 @@ async function loadSavedStrikeSelections() {
     if (!r.ok) throw new Error(d.error || 'Could not read saved strike selections.');
     for (const asset of ['BTC','ETH']) {
       const selection = d.selection?.[asset] || {};
-      $(strikeSelectId(asset, 'put')).dataset.saved = selection.put == null ? 'AUTO' : String(selection.put);
-      $(strikeSelectId(asset, 'call')).dataset.saved = selection.call == null ? 'AUTO' : String(selection.call);
+      $(strikeSelectId(asset)).dataset.saved = selection.kind && selection.kind !== 'auto' && selection.strike != null
+        ? `${selection.kind}:${selection.strike}` : 'AUTO';
     }
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
@@ -382,21 +386,22 @@ async function saveStrikeSelection(asset) {
     const loaded = await ensureOtmStrikes(asset);
     if (!loaded) return;
   }
-  const button = $(`${asset}-save-strikes`);
+  const button = $(`${asset}-save-strike`);
   button.disabled = true;
   $('strikeSelectionSummary').className = 'note';
   $('strikeSelectionSummary').textContent = `Saving ${asset} strike selectionâ€¦`;
-  const selection = {
-    put: $(strikeSelectId(asset, 'put')).value === 'AUTO' ? null : $(strikeSelectId(asset, 'put')).value,
-    call: $(strikeSelectId(asset, 'call')).value === 'AUTO' ? null : $(strikeSelectId(asset, 'call')).value,
-  };
+  const raw = $(strikeSelectId(asset)).value;
+  const [kind, strike] = raw === 'AUTO' ? ['auto', null] : raw.split(':');
+  const selection = {kind, strike: strike == null ? null : Number(strike)};
   try {
     const r = await fetch('/api/strike-selection', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset, ...selection})});
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || `Could not save ${asset} strike selection.`);
-    $(strikeSelectId(asset, 'put')).dataset.saved = selection.put ?? 'AUTO';
-    $(strikeSelectId(asset, 'call')).dataset.saved = selection.call ?? 'AUTO';
-    $('strikeSelectionSummary').textContent = `${asset} saved. ${selection.put == null ? 'Bullish put: automatic.' : `Bullish put: ${formatPrice(selection.put)} USD.`} ${selection.call == null ? 'Bearish call: automatic.' : `Bearish call: ${formatPrice(selection.call)} USD.`} Applies to the next new entry.`;
+    $(strikeSelectId(asset)).dataset.saved = raw;
+    const detail = selection.kind === 'auto'
+      ? 'Automatic selection.'
+      : `${selection.kind === 'put' ? 'Bullish put' : 'Bearish call'}: ${formatPrice(selection.strike)} USD.`;
+    $('strikeSelectionSummary').textContent = `${asset} saved. ${detail} Applies when the EMA signal matches the selected option type.`;
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
     $('strikeSelectionSummary').textContent = e.message || `Could not save ${asset} strike selection.`;
@@ -959,22 +964,30 @@ def persist_settings(values: dict[str, str]) -> None:
     env_path.write_text(text, encoding="utf-8")
 
 
-def read_strike_selections() -> dict[str, dict[str, float | None]]:
+def read_strike_selections() -> dict[str, dict[str, Any]]:
     try:
         saved = json.loads(STRIKE_SELECTION_PATH.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         saved = {}
-    result: dict[str, dict[str, float | None]] = {}
+    result: dict[str, dict[str, Any]] = {}
     for asset in ("BTC", "ETH"):
         row = saved.get(asset, {}) if isinstance(saved, dict) else {}
-        result[asset] = {
-            "put": float(row["put"]) if row.get("put") not in (None, "") else None,
-            "call": float(row["call"]) if row.get("call") not in (None, "") else None,
-        }
+        if row.get("kind") in ("put", "call") and row.get("strike") not in (None, ""):
+            result[asset] = {"kind": row["kind"], "strike": float(row["strike"])}
+            continue
+        # Read the previous two-selector format without keeping two choices.
+        old_put = row.get("put")
+        old_call = row.get("call")
+        if old_put not in (None, "") and old_call in (None, ""):
+            result[asset] = {"kind": "put", "strike": float(old_put)}
+        elif old_call not in (None, "") and old_put in (None, ""):
+            result[asset] = {"kind": "call", "strike": float(old_call)}
+        else:
+            result[asset] = {"kind": "auto", "strike": None}
     return result
 
 
-def write_strike_selections(selections: dict[str, dict[str, float | None]]) -> None:
+def write_strike_selections(selections: dict[str, dict[str, Any]]) -> None:
     temporary = STRIKE_SELECTION_PATH.with_suffix(".tmp")
     temporary.write_text(json.dumps(selections, separators=(",", ":")), encoding="utf-8")
     temporary.replace(STRIKE_SELECTION_PATH)
@@ -1403,20 +1416,17 @@ def save_strike_selection():
         return jsonify(error="Choose BTC or ETH."), 400
     try:
         chain = live_otm_strikes(asset)
-        allowed = {
-            "put": {float(value) for value in chain["puts"]},
-            "call": {float(value) for value in chain["calls"]},
-        }
-        selection: dict[str, float | None] = {}
-        for kind in ("put", "call"):
-            raw = body.get(kind)
-            if raw in (None, "", "AUTO"):
-                selection[kind] = None
-                continue
-            strike = float(raw)
-            if strike not in allowed[kind]:
-                raise ValueError(f"{strike:g} is no longer an available OTM {kind} strike for the nearest expiry. Refresh the strike list and select an available OTM strike.")
-            selection[kind] = strike
+        kind = str(body.get("kind", "auto")).lower()
+        if kind == "auto":
+            selection = {"kind": "auto", "strike": None}
+        elif kind in ("put", "call"):
+            strike = float(body.get("strike"))
+            allowed = {float(value) for value in chain[f"{kind}s"]}
+            if strike not in allowed:
+                raise ValueError(f"{strike:g} is no longer an available shared OTM {kind} strike. Refresh the strike list and choose an available strike.")
+            selection = {"kind": kind, "strike": strike}
+        else:
+            raise ValueError("Choose an OTM put, Automatic selection, or an OTM call.")
     except (TypeError, ValueError) as exc:
         return jsonify(error=str(exc)), 400
     except Exception as exc:
