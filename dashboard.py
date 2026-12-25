@@ -323,6 +323,13 @@ function selectedSymbols() {
     document.querySelector(`.segment-check[value="${symbol}"]`).checked);
 }
 function strikeSelectId(asset) { return `${asset}-strike`; }
+function strikeChoiceLabel(asset) {
+  const select = $(strikeSelectId(asset));
+  const value = select.value || select.dataset.saved || 'AUTO';
+  if (value === 'AUTO') return `${asset}: Automatic`;
+  const [kind, strike] = value.split(':');
+  return `${asset}: ${kind === 'put' ? 'P' : 'C'} ${formatPrice(strike)} USD`;
+}
 let sharedSaleExpiries = {BTC:[], ETH:[]};
 function setSharedSaleExpiryOptions(saved = 'AUTO') {
   const common = sharedSaleExpiries.BTC.filter(expiry => sharedSaleExpiries.ETH.includes(expiry));
@@ -414,7 +421,8 @@ async function saveSaleExpiry() {
     if (!r.ok) throw new Error(d.error || 'Could not save sale expiry.');
     $('sale-expiry').dataset.saved = d.sale_expiry || 'AUTO';
     const queued = Object.entries(d.entry_requests || {}).map(([asset, message]) => `${asset}: ${message}`).join('; ');
-    $('strikeSelectionSummary').textContent = `Sale expiry ${d.sale_expiry || 'nearest available'} saved for both BTC and ETH. Each hedge uses the following expiry automatically. ${queued || (d.strategy_running ? 'No selected assets were queued.' : 'Strategy is stopped, so saving did not place an order.')}`;
+    const strikes = `${strikeChoiceLabel('BTC')}; ${strikeChoiceLabel('ETH')}`;
+    $('strikeSelectionSummary').textContent = `Sale expiry ${d.sale_expiry || 'nearest available'} saved for both BTC and ETH. ${strikes}. Each hedge uses the following expiry automatically. ${queued || (d.strategy_running ? 'No selected assets were queued.' : 'Strategy is stopped, so saving did not place an order.')}`;
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
     $('strikeSelectionSummary').textContent = e.message || 'Could not save sale expiry.';
