@@ -586,7 +586,15 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
     spot = current_price(asset, ticks)
     if trade:
         if trade.get("phase") == "closed_externally":
-            return
+            if frame is None:
+                return
+            current_direction = "bullish" if float(frame.iloc[-1].ema9) > float(frame.iloc[-1].ema21) else "bearish"
+            if current_direction == trade.get("direction"):
+                return
+            state.setdefault("trades", {}).pop(asset, None)
+            save_state(state)
+            trade = None
+    if trade:
         latest_premium = ticks.get(trade["option"]["symbol"], {}).get("close")
         if latest_premium not in (None, "", 0, "0"):
             trade["last_premium"] = float(latest_premium)
