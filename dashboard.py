@@ -253,6 +253,7 @@ async function refresh() {
       const pnlValue = p.unrealized_pnl == null ? NaN : Number(p.unrealized_pnl);
       const pnlText = Number.isFinite(pnlValue) ? formatPnl(pnlValue) : 'unavailable';
       const pnlClass = !Number.isFinite(pnlValue) || pnlValue === 0 ? 'pnl-flat' : pnlValue > 0 ? 'pnl-positive' : 'pnl-negative';
+      const payoffText = p.payoff_review?.max_loss_pnl == null ? 'Starts 30 min after hedge' : formatPnl(p.payoff_review.max_loss_pnl);
       const hedgeStatus = p.hedge_status || 'NOT FILLED';
       const hedgeLegs = ['FILLED', 'PARTIAL'].includes(hedgeStatus) && (p.hedge_legs || []).length
         ? `<div class="trade-legs"><strong>Hedge positions</strong><br>${p.hedge_legs.map(leg => {
@@ -262,7 +263,7 @@ async function refresh() {
             const exitText = leg.exit_quote == null ? 'quote unavailable' : `${escapeHtml(leg.quote_side)} ${formatPrice(leg.exit_quote)}`;
             return `${escapeHtml(leg.label)}: ${escapeHtml(leg.side)} ${escapeHtml(leg.size)} · ${escapeHtml(leg.symbol)} · exit ${exitText} · <span class="${legClass}">${escapeHtml(legPnl)}</span>`;
           }).join('<br>')}</div>` : '';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="trade-summary-grid"><div class="trade-hedge"><div class="trade-hedge-label">Hedge</div><div class="trade-hedge-value">${escapeHtml(hedgeStatus)}</div></div><div class="trade-right"><div><div class="trade-field-label">Strike</div><div class="trade-field-value">${strikeText}</div></div><div><div class="trade-field-label">Entry price</div><div class="trade-field-value">${entryText}</div></div><div><div class="trade-field-label">Target</div><div class="trade-field-value">${riskTargetText}</div></div><div><div class="trade-field-label">Running P&amp;L (bid/ask)</div><div class="trade-field-value ${pnlClass}">${escapeHtml(pnlText)}</div></div></div>${hedgeLegs}</div></div>`;
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="trade-summary-grid"><div class="trade-hedge"><div class="trade-hedge-label">Hedge</div><div class="trade-hedge-value">${escapeHtml(hedgeStatus)}</div></div><div class="trade-right"><div><div class="trade-field-label">Strike</div><div class="trade-field-value">${strikeText}</div></div><div><div class="trade-field-label">Entry price</div><div class="trade-field-value">${entryText}</div></div><div><div class="trade-field-label">Target</div><div class="trade-field-value">${riskTargetText}</div></div><div><div class="trade-field-label">Running P&amp;L (bid/ask)</div><div class="trade-field-value ${pnlClass}">${escapeHtml(pnlText)}</div></div><div><div class="trade-field-label">Payoff maximum loss</div><div class="trade-field-value">${escapeHtml(payoffText)}</div></div></div>${hedgeLegs}</div></div>`;
       }).join('') : '<p class="note">No confirmed open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.api_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -890,6 +891,8 @@ def get_recent_trade_activity() -> tuple[list[dict[str, Any]], str | None]:
                 order_reasons[order_id] = "EMA 9/21 option entry"
             elif client_id.startswith("optbot-target-"):
                 order_reasons[order_id] = "80% option premium decay target"
+            elif client_id.startswith("optbot-maxloss-close-"):
+                order_reasons[order_id] = "30-minute payoff maximum-loss close"
             elif client_id.startswith("optbot-hedge-option-"):
                 order_reasons[order_id] = "Futures hedge protection"
             elif client_id.startswith("optbot-"):
@@ -1131,6 +1134,7 @@ def build_status_snapshot() -> dict[str, Any]:
                 "mark_price": trade.get("last_premium"),
                 "risk_reward_target": float(trade.get("entry_premium", 0)) * 0.2,
                 "phase": trade.get("phase", ""), "strike": option.get("strike"),
+                "payoff_review": trade.get("payoff_review"),
                 "hedge_open": bool(trade.get("hedge_open")), "expiry": option.get("expiry"),
                 "hedge_filled_size": max(int(trade.get("future_filled_size", 0)),
                                           int(trade.get("option_hedge_filled_size", 0))),

@@ -240,7 +240,8 @@ def choose_contract(asset: str, direction: str, price: float,
     )
     return {"asset": asset, "symbol": product["symbol"], "product_id": int(product["id"]),
             "contract_type": wanted, "strike": strike, "last_premium": premium,
-            "expiry": expiry.isoformat(), "tick_size": str(product.get("tick_size", "0.01"))}
+            "expiry": expiry.isoformat(), "tick_size": str(product.get("tick_size", "0.01")),
+            "contract_value": str(product.get("contract_value", ""))}
 
 
 def selected_strike(asset: str, direction: str) -> float | None:
@@ -257,7 +258,7 @@ def order(product: dict[str, Any], side: str, size: int, tag: str,
           reduce_only: bool = False) -> dict[str, Any]:
     body = {"product_id": product["product_id"], "size": int(size), "side": side,
             "order_type": "market_order", "time_in_force": "ioc",
-            "reduce_only": reduce_only,
+            "reduce_only": reduce_only or tag.startswith(("target-", "expiry-", "maxloss-close-")),
             "client_order_id": f"optbot-{tag}-{int(time.time())}-{uuid.uuid4().hex[:6]}"[:32]}
     data = request_api("POST", "/v2/orders", body=body, auth=True)
     result = data.get("result") or {}
@@ -354,7 +355,10 @@ def future_product(asset: str) -> dict[str, Any]:
     p = data.get("result") or {}
     if not p:
         raise RuntimeError(f"Could not resolve {asset}USD perpetual.")
-    return {"symbol": p["symbol"], "product_id": int(p["id"]), "tick_size": str(p.get("tick_size", "0.01"))}
+    return {"symbol": p["symbol"], "product_id": int(p["id"]),
+            "tick_size": str(p.get("tick_size", "0.01")),
+            "contract_type": str(p.get("contract_type", "perpetual_futures")),
+            "contract_value": str(p.get("contract_value", ""))}
 
 
 def option_hedge_product(asset: str, option_type: str, strike: float,
@@ -374,7 +378,10 @@ def option_hedge_product(asset: str, option_type: str, strike: float,
     if not matches:
         raise RuntimeError(f"Delta has no same-expiry, same-strike {option_type} hedge for {asset}.")
     p = matches[0]
-    return {"symbol": p["symbol"], "product_id": int(p["id"]), "tick_size": str(p.get("tick_size", "0.01"))}
+    return {"symbol": p["symbol"], "product_id": int(p["id"]),
+            "tick_size": str(p.get("tick_size", "0.01")),
+            "contract_type": str(p.get("contract_type", "perpetual_futures")),
+            "contract_value": str(p.get("contract_value", ""))}
 
 
 def stop_filled_size(order_info: dict[str, Any]) -> int:
@@ -418,6 +425,149 @@ def hedge_stop_prices(asset: str, direction: str, strike: float) -> tuple[str, f
     return "sell", limit_price + gap, limit_price
 
 
+def live_hedged_positions(trade: dict[str, Any], require_all: bool = True
+                          ) -> tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Return Delta's current positions and top-of-book quotes for the three legs."""
+    products = {
+        "short_option": trade.get("option") or {},
+        "future": trade.get("future") or {},
+        "hedge_option": trade.get("hedge_option") or {},
+    }
+    if any(not product.get("product_id") or not product.get("symbol") for product in products.values()):
+        raise RuntimeError("The three-leg hedge product details are incomplete; payoff check is paused.")
+    ids = ",".join(str(product["product_id"]) for product in products.values())
+    payload = request_api("GET", "/v2/positions/margined", {"product_ids": ids}, auth=True)
+    rows = payload.get("result") or []
+    by_symbol = {str(row.get("product_symbol")): row for row in rows if row.get("product_symbol")}
+    positions: dict[str, dict[str, Any]] = {}
+    for name, product in products.items():
+        position = by_symbol.get(str(product["symbol"]))
+        if not position or not int(float(position.get("size", 0) or 0)):
+            if not require_all:
+                continue
+            raise RuntimeError(f"Delta does not confirm the {name.replace('_', ' ')} leg open yet.")
+        positions[name] = position
+    symbols = ",".join(str(products[name]["symbol"]) for name in positions)
+    tickers: dict[str, dict[str, Any]] = {}
+    if symbols:
+        tick_payload = request_api("GET", f"/v2/tickers/{symbols}")
+        result = tick_payload.get("result") or []
+        tick_rows = [result] if isinstance(result, dict) else result
+        tickers = {str(row.get("symbol")): row for row in tick_rows if row.get("symbol")}
+    return positions, tickers
+
+
+def payoff_risk_metrics(trade: dict[str, Any], positions: dict[str, dict[str, Any]],
+                        tickers: dict[str, dict[str, Any]]) -> tuple[float, float]:
+    """Return executable current P&L and worst expiry payoff for the three legs."""
+    products = {
+        "short_option": trade.get("option") or {},
+        "future": trade.get("future") or {},
+        "hedge_option": trade.get("hedge_option") or {},
+    }
+    legs: list[tuple[int, float, float, str, float]] = []
+    current_pnl = 0.0
+    strikes: list[float] = []
+    high_tail_slope = 0.0
+    for name, product in products.items():
+        symbol = str(product["symbol"])
+        position = positions[name]
+        signed_size = int(float(position.get("size", 0)))
+        entry = float(position.get("entry_price"))
+        metadata = position.get("product") or {}
+        contract_value = float(metadata.get("contract_value") or product.get("contract_value") or 0)
+        if contract_value <= 0:
+            raise RuntimeError(f"Delta did not provide a usable contract value for {symbol}.")
+        ticker = tickers.get(symbol) or {}
+        quotes = ticker.get("quotes") or {}
+        exit_quote = quotes.get("best_ask" if signed_size < 0 else "best_bid")
+        if exit_quote in (None, "", 0, "0"):
+            raise RuntimeError(f"Delta did not provide the executable close quote for {symbol}.")
+        current_pnl += (float(exit_quote) - entry) * signed_size * contract_value
+        contract_type = str(metadata.get("contract_type") or product.get("contract_type") or "")
+        strike_raw = metadata.get("strike_price", product.get("strike"))
+        strike = float(strike_raw) if strike_raw not in (None, "") else 0.0
+        if contract_type in ("call_options", "put_options"):
+            if strike <= 0:
+                raise RuntimeError(f"Delta did not provide a strike for {symbol} payoff analysis.")
+            strikes.append(strike)
+        elif contract_type not in ("futures", "perpetual_futures"):
+            raise RuntimeError(f"Unsupported product type for payoff analysis: {contract_type or symbol}.")
+        if contract_type in ("perpetual_futures", "futures") or contract_type == "call_options":
+            high_tail_slope += signed_size * contract_value
+        legs.append((signed_size, entry, contract_value, contract_type, strike))
+
+    if not strikes:
+        raise RuntimeError("The hedged options have no payoff strike to analyze.")
+    max_strike = max(strikes)
+    # Expiry payoff is piecewise linear, so check zero and each option kink.
+    scenario_prices = {0.0, max_strike}
+    for strike in strikes:
+        scenario_prices.add(strike)
+        scenario_prices.add(max(0.0, strike - max(0.01, strike * 1e-8)))
+        scenario_prices.add(strike + max(0.01, strike * 1e-8))
+    scenario_prices.add(max_strike * 2 + 1.0)
+
+    def pnl_at_expiry(underlying: float) -> float:
+        result = 0.0
+        for signed_size, entry, contract_value, contract_type, strike in legs:
+            if contract_type in ("futures", "perpetual_futures"):
+                result += (underlying - entry) * signed_size * contract_value
+            elif contract_type == "call_options":
+                result += (max(underlying - strike, 0.0) - entry) * signed_size * contract_value
+            elif contract_type == "put_options":
+                result += (max(strike - underlying, 0.0) - entry) * signed_size * contract_value
+        return result
+
+    if high_tail_slope < -1e-9:
+        raise RuntimeError("The three-leg payoff has unbounded loss above the highest strike; automatic max-loss comparison is disabled.")
+    max_loss_pnl = min(pnl_at_expiry(price) for price in scenario_prices)
+    return current_pnl, max_loss_pnl
+
+
+def close_hedged_trade_for_payoff_loss(asset: str, trade: dict[str, Any], state: dict[str, Any],
+                                       positions: dict[str, dict[str, Any]]) -> bool:
+    """Reduce-only market-close all three legs, resuming safely after partial fills."""
+    names = ("short_option", "future", "hedge_option")
+    products = {
+        "short_option": trade["option"],
+        "future": trade["future"],
+        "hedge_option": trade["hedge_option"],
+    }
+    remaining = trade.setdefault("payoff_close_remaining", {
+        name: abs(int(float((positions.get(name) or {}).get("size", 0)))) for name in names
+    })
+    trade["phase"] = "payoff_loss_close_pending"
+    save_state(state)
+    for name in names:
+        quantity = int(remaining.get(name, 0))
+        if quantity <= 0:
+            continue
+        position = positions.get(name)
+        if not position:
+            remaining[name] = 0
+            save_state(state)
+            continue
+        signed_size = int(float(position.get("size", 0)))
+        if not signed_size:
+            remaining[name] = 0
+            save_state(state)
+            continue
+        quantity = min(quantity, abs(signed_size))
+        side = "buy" if signed_size < 0 else "sell"
+        execution = place_market_order(
+            products[name], side, quantity, f"maxloss-close-{asset}-{name}", state
+        )
+        remaining[name] = max(0, quantity - int(execution["filled_size"]))
+        save_state(state)
+    if all(int(remaining.get(name, 0)) <= 0 for name in names):
+        state.setdefault("trades", {}).pop(asset, None)
+        save_state(state)
+        status("OK", f"{asset}: all three hedge legs market-closed after the 30-minute payoff max-loss threshold.")
+        return True
+    return False
+
+
 def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
     trade = state.get("trades", {}).get(asset)
     try:
@@ -440,6 +590,28 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
             trade["last_premium"] = float(latest_premium)
             save_state(state)
         expiry = datetime.fromisoformat(trade["option"]["expiry"])
+        if trade.get("phase") == "payoff_loss_close_pending":
+            positions, _ = live_hedged_positions(trade, require_all=False)
+            close_hedged_trade_for_payoff_loss(asset, trade, state, positions)
+            return
+        if trade.get("hedge_open") and trade.get("hedge_time"):
+            hedged_at = datetime.fromisoformat(trade["hedge_time"])
+            if hedged_at.tzinfo is None:
+                hedged_at = hedged_at.replace(tzinfo=IST)
+            if (datetime.now(IST) - hedged_at).total_seconds() >= 30 * 60:
+                positions, live_tickers = live_hedged_positions(trade)
+                current_pnl, max_loss_pnl = payoff_risk_metrics(trade, positions, live_tickers)
+                trade["payoff_review"] = {
+                    "reviewed_at": datetime.now(IST).isoformat(),
+                    "current_pnl": current_pnl,
+                    "max_loss_pnl": max_loss_pnl,
+                }
+                save_state(state)
+                if current_pnl <= max_loss_pnl:
+                    log.info("TRADE_EVENT|%s|%s 30-minute payoff maximum-loss threshold", datetime.now(IST).strftime("%H:%M:%S"), asset.lower())
+                    status("OK", f"{asset}: 30-minute payoff max-loss threshold reached; closing all three legs at market.")
+                    close_hedged_trade_for_payoff_loss(asset, trade, state, positions)
+                    return
         if trade.get("phase") == "entry_pending":
             execution = place_market_order(trade["option"], "sell", int(trade["lots"]), f"entry-{asset}", state)
             filled_size = int(execution["filled_size"])
