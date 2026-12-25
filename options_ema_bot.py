@@ -585,6 +585,8 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
     products, ticks = get_products_and_tickers(asset)
     spot = current_price(asset, ticks)
     if trade:
+        if trade.get("phase") == "closed_externally":
+            return
         latest_premium = ticks.get(trade["option"]["symbol"], {}).get("close")
         if latest_premium not in (None, "", 0, "0"):
             trade["last_premium"] = float(latest_premium)
@@ -599,7 +601,16 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
             if hedged_at.tzinfo is None:
                 hedged_at = hedged_at.replace(tzinfo=IST)
             if (datetime.now(IST) - hedged_at).total_seconds() >= 30 * 60:
-                positions, live_tickers = live_hedged_positions(trade)
+                positions, live_tickers = live_hedged_positions(trade, require_all=False)
+                if not positions:
+                    trade["phase"] = "closed_externally"
+                    trade["hedge_open"] = False
+                    trade["closed_externally_at"] = datetime.now(IST).isoformat()
+                    save_state(state)
+                    status("OK", f"{asset}: Delta confirms the dashboard trade is already closed; no replacement entry will be opened.")
+                    return
+                if len(positions) != 3:
+                    raise RuntimeError(f"Delta shows only {len(positions)} of the three hedge legs open; payoff check paused for manual reconciliation.")
                 current_pnl, max_loss_pnl = payoff_risk_metrics(trade, positions, live_tickers)
                 trade["payoff_review"] = {
                     "reviewed_at": datetime.now(IST).isoformat(),

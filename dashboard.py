@@ -244,7 +244,7 @@ async function refresh() {
       : 'EMA trend: waiting for the strategy to read completed candles.';
     if (d.positions_error) $('positions').innerHTML = `<p class="error">Could not read Delta positions: ${escapeHtml(d.positions_error)}</p>`;
     else {
-      const openPositions = d.positions.filter(p => Number(p.size) !== 0 && p.phase !== 'entry_pending');
+      const openPositions = d.positions.filter(p => Number(p.size) !== 0 && p.phase !== 'entry_pending' && p.confirmed_open !== false);
       $('positions').innerHTML = openPositions.length ? openPositions.map(p => {
       const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
       const strikeValue = Number(p.strike);
@@ -1135,6 +1135,7 @@ def build_status_snapshot() -> dict[str, Any]:
                 "risk_reward_target": float(trade.get("entry_premium", 0)) * 0.2,
                 "phase": trade.get("phase", ""), "strike": option.get("strike"),
                 "payoff_review": trade.get("payoff_review"),
+                "confirmed_open": None,
                 "hedge_open": bool(trade.get("hedge_open")), "expiry": option.get("expiry"),
                 "hedge_filled_size": max(int(trade.get("future_filled_size", 0)),
                                           int(trade.get("option_hedge_filled_size", 0))),
@@ -1158,6 +1159,12 @@ def build_status_snapshot() -> dict[str, Any]:
     if API_KEY and API_SECRET and live_position_ids and not positions_error:
         try:
             delta_positions = get_margined_positions(sorted(live_position_ids))
+            for position in positions:
+                position["confirmed_open"] = any(
+                    int(float(delta_positions.get(str(symbol), {}).get("size", 0) or 0)) != 0
+                    for symbol in (position.get("symbol"), position.get("future_symbol"), position.get("hedge_option_symbol"))
+                    if symbol
+                )
             leg_symbols = [symbol for position in positions for symbol in (
                 position.get("symbol"), position.get("future_symbol"),
                 position.get("hedge_option_symbol")) if symbol]
