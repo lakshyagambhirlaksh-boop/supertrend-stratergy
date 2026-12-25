@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parent
 BOT_PATH = ROOT / "options_ema_bot.py"
 OPTIONS_STATE_PATH = ROOT / ".options_ema_state.json"
 STRIKE_SELECTION_PATH = ROOT / ".options_strike_selection.json"
+ENTRY_REQUEST_PATH = ROOT / ".options_entry_requests.json"
 LOG_PATH = ROOT / "strategy.log"
 BOT_SERVICE = os.getenv("OPTIONS_BOT_SERVICE", "supertrend-options-bot.service")
 USE_SYSTEMD_BOT = os.name == "posix" and Path("/run/systemd/system").exists()
@@ -148,7 +149,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta BTC/ETH Options EMA Strategy</h1><p class="sub">BTC and ETH options with futures hedging Â· completed EMA 9/21 trend Â· daily entry at 5:31 PM IST</p></div>
+    <div><h1>Delta BTC/ETH Options EMA Strategy</h1><p class="sub">BTC and ETH options with futures hedging Â· completed EMA 9/21 trend Â· save-triggered entry or expiry-cycle entry at 5:31 PM IST</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checkingâ€¦</div></div>
   </div>
   <div class="grid">
@@ -412,7 +413,8 @@ async function saveSaleExpiry() {
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Could not save sale expiry.');
     $('sale-expiry').dataset.saved = d.sale_expiry || 'AUTO';
-    $('strikeSelectionSummary').textContent = `Sale expiry ${d.sale_expiry || 'nearest available'} saved for both BTC and ETH. Each hedge uses the following expiry automatically.`;
+    const queued = Object.entries(d.entry_requests || {}).map(([asset, message]) => `${asset}: ${message}`).join('; ');
+    $('strikeSelectionSummary').textContent = `Sale expiry ${d.sale_expiry || 'nearest available'} saved for both BTC and ETH. Each hedge uses the following expiry automatically. ${queued || (d.strategy_running ? 'No selected assets were queued.' : 'Strategy is stopped, so saving did not place an order.')}`;
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
     $('strikeSelectionSummary').textContent = e.message || 'Could not save sale expiry.';
@@ -430,7 +432,8 @@ async function saveStrikeSelection(asset) {
     if (!r.ok) throw new Error(d.error || `Could not save ${asset} strike selection.`);
     $(strikeSelectId(asset)).dataset.saved = raw;
     const detail = kind === 'auto' ? 'Automatic selection.' : `${kind === 'put' ? 'Bullish put' : 'Bearish call'}: ${formatPrice(strike)} USD.`;
-    $('strikeSelectionSummary').textContent = `${asset} strike saved for the next entry. ${detail} The shared sale expiry applies to both assets.`;
+    const queued = d.entry_requests?.[asset];
+    $('strikeSelectionSummary').textContent = `${asset} strike saved. ${detail} The shared sale expiry applies to both assets. ${queued || (d.strategy_running ? 'No live entry was queued.' : 'Strategy is stopped, so saving did not place an order.')}`;
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
     $('strikeSelectionSummary').textContent = e.message || `Could not save ${asset} strike selection.`;
@@ -505,7 +508,7 @@ async function startBot() {
   if (!Number.isInteger(lots) || lots < 1 || lots > 10000) { alert('Lots must be a whole number from 1 to 10000.'); return; }
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
-  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? The bot opens at most one new trade per asset each day at or after 5:31 PM IST. Size: ${sizeText}. Bullish sells a put; bearish sells a call. It sells on the selected sale expiry and uses the following available expiry automatically for the same-strike opposite-option hedge. Ten seconds after the option sale fills, it places a GTC futures stop-limit with the hedge level 7 ETH points or 50 BTC points from strike, and a trigger-to-limit gap of $1 for ETH or $10 for BTC. If the 80% decay target hits before the futures hedge fills, it cancels the stop and buys back the option. At 5:30 PM IST on the sale expiry, it leaves the expiring short option for Delta settlement and market-closes any futures and hedge. Market orders can incur taker fees and slippage.`)) return;
+  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? Saving a sale expiry or strike while the strategy is running requests an immediate entry if that asset has no open trade; otherwise it queues entry for 5:31 PM IST after the current trade expiry cycle. Size: ${sizeText}. Bullish sells a put; bearish sells a call. It sells on the selected sale expiry and uses the following available expiry automatically for the same-strike opposite-option hedge. Ten seconds after the option sale fills, it places a GTC futures stop-limit with the hedge level 7 ETH points or 50 BTC points from strike, and a trigger-to-limit gap of $1 for ETH or $10 for BTC. If the 80% decay target hits before the futures hedge fills, it cancels the stop and buys back the option. At 5:30 PM IST on the sale expiry, it leaves the expiring short option for Delta settlement and market-closes any futures and hedge. Market orders can incur taker fees and slippage.`)) return;
   $('status').textContent = 'RUNNING Â· STARTING';
   $('status').className = 'state on';
   $('live').textContent = 'Starting the strategy and connecting to Deltaâ€¦';
@@ -1048,6 +1051,56 @@ def write_sale_expiry(value: str | None) -> None:
     temporary.replace(STRIKE_SELECTION_PATH)
 
 
+def request_entries_after_save(assets: list[str]) -> dict[str, str]:
+    """Queue a live entry now, or at the open trade's 5:31 PM expiry cycle."""
+    if not (strategy_requested_running or process_is_running()):
+        return {}
+    now = datetime.now(TRADE_TIMEZONE)
+    try:
+        state = json.loads(OPTIONS_STATE_PATH.read_text(encoding="utf-8"))
+        trades = state.get("trades", {}) if isinstance(state, dict) else {}
+    except (OSError, ValueError, TypeError):
+        trades = {}
+    try:
+        requests = json.loads(ENTRY_REQUEST_PATH.read_text(encoding="utf-8"))
+        if not isinstance(requests, dict):
+            requests = {}
+    except (OSError, ValueError):
+        requests = {}
+
+    result: dict[str, str] = {}
+    for asset in assets:
+        if asset not in ("BTC", "ETH"):
+            continue
+        trade = trades.get(asset) if isinstance(trades, dict) else None
+        if trade:
+            expiry_text = ((trade.get("option") or {}).get("expiry")
+                           if isinstance(trade, dict) else None)
+            try:
+                expiry = datetime.fromisoformat(str(expiry_text))
+                if expiry.tzinfo is None:
+                    expiry = expiry.replace(tzinfo=TRADE_TIMEZONE)
+                else:
+                    expiry = expiry.astimezone(TRADE_TIMEZONE)
+                not_before = datetime.combine(expiry.date(), datetime.min.time(), tzinfo=TRADE_TIMEZONE).replace(hour=17, minute=31)
+            except (TypeError, ValueError):
+                cycle_date = now.date() if (now.hour, now.minute) < (17, 31) else now.date() + timedelta(days=1)
+                not_before = datetime.combine(cycle_date, datetime.min.time(), tzinfo=TRADE_TIMEZONE).replace(hour=17, minute=31)
+            if not_before < now:
+                not_before = now
+            result[asset] = f"queued for {not_before.strftime('%d %b %Y %I:%M %p')} IST after its current trade"
+        else:
+            not_before = now
+            result[asset] = "requested immediately; no open strategy trade"
+        requests[asset] = {"not_before": not_before.isoformat(), "requested_at": now.isoformat()}
+
+    if result:
+        temporary = ENTRY_REQUEST_PATH.with_suffix(".tmp")
+        temporary.write_text(json.dumps(requests, separators=(",", ":")), encoding="utf-8")
+        temporary.replace(ENTRY_REQUEST_PATH)
+    return result
+
+
 def live_otm_strikes(asset: str, selected_sale_expiry: str | None = None,
                      strict_sale_expiry: bool = False) -> dict[str, Any]:
     products, tickers = get_products_and_tickers(asset)
@@ -1495,7 +1548,11 @@ def save_shared_sale_expiry():
     selected_expiry = body.get("sale_expiry")
     if selected_expiry in (None, "", "AUTO"):
         write_sale_expiry(None)
-        return jsonify(ok=True, sale_expiry=None)
+        assets = [asset for asset in (active_segment or selected_segment).split(",")
+                  if asset in ("BTC", "ETH")]
+        return jsonify(ok=True, sale_expiry=None,
+                       strategy_running=strategy_requested_running or process_is_running(),
+                       entry_requests=request_entries_after_save(assets))
     try:
         # Validate that the same sale expiry and a following hedge expiry exist for both assets.
         for asset in ("BTC", "ETH"):
@@ -1507,7 +1564,11 @@ def save_shared_sale_expiry():
     except OSError as exc:
         log.exception("Could not save shared sale expiry")
         return jsonify(error=f"Could not save sale expiry: {exc}"), 500
-    return jsonify(ok=True, sale_expiry=str(selected_expiry)[:10])
+    assets = [asset for asset in (active_segment or selected_segment).split(",")
+              if asset in ("BTC", "ETH")]
+    return jsonify(ok=True, sale_expiry=str(selected_expiry)[:10],
+                   strategy_running=strategy_requested_running or process_is_running(),
+                   entry_requests=request_entries_after_save(assets))
 
 
 @app.post("/api/strike-selection")
@@ -1542,7 +1603,9 @@ def save_strike_selection():
     except OSError as exc:
         log.exception("Could not save %s strike selection", asset)
         return jsonify(error=f"Could not save strike selection: {exc}"), 500
-    return jsonify(ok=True, asset=asset, selection=selection, sale_expiry=chain["sale_expiry"])
+    return jsonify(ok=True, asset=asset, selection=selection, sale_expiry=chain["sale_expiry"],
+                   strategy_running=strategy_requested_running or process_is_running(),
+                   entry_requests=request_entries_after_save([asset]))
 
 
 @app.post("/api/timeframe")

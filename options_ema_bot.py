@@ -32,6 +32,7 @@ SYMBOLS = tuple(x.strip().upper() for x in os.getenv("TRADE_SYMBOLS", "BTC,ETH")
 LOTS = int(os.getenv("LOTS_PER_SEGMENT", "1"))
 STATE_PATH = Path(__file__).with_name(".options_ema_state.json")
 STRIKE_SELECTION_PATH = Path(__file__).with_name(".options_strike_selection.json")
+ENTRY_REQUEST_PATH = Path(__file__).with_name(".options_entry_requests.json")
 POLL = 2
 IST = ZoneInfo("Asia/Kolkata")
 STOP = False
@@ -110,6 +111,24 @@ def load_state() -> dict[str, Any]:
         return value if isinstance(value, dict) else {}
     except (OSError, ValueError):
         return {}
+
+
+def load_entry_requests() -> dict[str, dict[str, Any]]:
+    try:
+        value = json.loads(ENTRY_REQUEST_PATH.read_text(encoding="utf-8"))
+        return value if isinstance(value, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def clear_entry_request(asset: str) -> None:
+    requests = load_entry_requests()
+    if asset not in requests:
+        return
+    requests.pop(asset, None)
+    temporary = ENTRY_REQUEST_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(requests, separators=(",", ":")), encoding="utf-8")
+    temporary.replace(ENTRY_REQUEST_PATH)
 
 
 def candles(symbol: str, timeframe: str) -> pd.DataFrame:
@@ -804,10 +823,47 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
     if frame is None:
         raise RuntimeError(f"Could not read completed {timeframe} EMA candles for {asset}.")
     now = datetime.now(IST)
-    if (now.hour, now.minute) < (17, 31):
-        status("OK", f"{asset}: waiting for the scheduled 5:31 PM IST expiry-cycle entry.")
+    request = load_entry_requests().get(asset)
+    request_time = None
+    if isinstance(request, dict):
+        try:
+            request_time = datetime.fromisoformat(str(request["not_before"]))
+            if request_time.tzinfo is None:
+                request_time = request_time.replace(tzinfo=IST)
+            else:
+                request_time = request_time.astimezone(IST)
+        except (KeyError, TypeError, ValueError):
+            request_time = now
+    entry_requested = request_time is not None and now >= request_time
+    if request_time is not None and not entry_requested:
+        status("OK", f"{asset}: saved entry is queued for {request_time.strftime('%d %b %Y %I:%M %p')} IST after the current trade cycle.")
         return
-    if state["last_entry_dates"].get(asset) == now.date().isoformat():
+
+    if not entry_requested:
+        selected_expiry = selected_sale_expiry(asset)
+        future_expiries = sorted({expiry.date() for product in products
+                                  if (expiry := expiry_value(product)) is not None and expiry > now})
+        sale_dates = future_expiries[:-1]
+        if not sale_dates:
+            raise RuntimeError(f"Delta has no sale expiry with a later expiry available to hedge {asset}.")
+        if selected_expiry:
+            try:
+                chosen_date = date.fromisoformat(selected_expiry[:10])
+            except ValueError as exc:
+                raise RuntimeError("The saved sale expiry is invalid; choose an available sale expiry in the dashboard.") from exc
+            if chosen_date in sale_dates:
+                effective_sale_date = chosen_date
+            elif chosen_date < sale_dates[0]:
+                effective_sale_date = sale_dates[0]
+            else:
+                raise RuntimeError(f"Selected sale expiry {chosen_date.isoformat()} is unavailable for {asset}.")
+        else:
+            effective_sale_date = sale_dates[0]
+        scheduled_date = effective_sale_date - timedelta(days=1)
+        if now.date() != scheduled_date or (now.hour, now.minute) < (17, 31):
+            status("OK", f"{asset}: sale expiry {effective_sale_date.isoformat()} is scheduled for {scheduled_date.isoformat()} at 5:31 PM IST.")
+            return
+    if not entry_requested and state["last_entry_dates"].get(asset) == now.date().isoformat():
         status("OK", f"{asset}: today’s 5:31 PM IST entry has already been submitted.")
         return
     latest = frame.iloc[-1]
@@ -829,6 +885,9 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
     }
     state["last_entry_dates"][asset] = now.date().isoformat()
     save_state(state)
+    if entry_requested:
+        clear_entry_request(asset)
+        status("OK", f"{asset}: placing the saved sale expiry/strike entry now because no strategy trade was open.")
     execution = place_market_order(option, "sell", LOTS, f"entry-{asset}", state)
     filled_size = int(execution["filled_size"])
     if filled_size:
@@ -881,6 +940,11 @@ def main() -> None:
         time.sleep(1)
     for worker in workers:
         worker.join(timeout=15)
+    for asset in SYMBOLS:
+        try:
+            clear_entry_request(asset)
+        except OSError:
+            log.exception("Could not clear pending %s entry request on strategy stop.", asset)
     for key, pending in list(state.items()):
         if key.startswith("pending_") and isinstance(pending, dict) and pending.get("id"):
             try:

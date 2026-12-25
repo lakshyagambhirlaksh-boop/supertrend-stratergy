@@ -16,5 +16,7 @@ dashboard.log
 .options_ema_state.tmp
 .options_strike_selection.json
 .options_strike_selection.tmp
+.options_entry_requests.json
+.options_entry_requests.tmp
 .venv/
 venv/
