@@ -171,7 +171,7 @@ PAGE = r'''<!doctype html>
           <div class="strike-selection-row"><strong>ETH</strong><select id="ETH-put-strike" aria-label="ETH bullish put strike" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')"><option value="AUTO">Put: automatic</option></select><select id="ETH-call-strike" aria-label="ETH bearish call strike" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')"><option value="AUTO">Call: automatic</option></select><button id="ETH-save-strikes" onclick="saveStrikeSelection('ETH')">Save ETH</button></div>
           <p id="strikeSelectionSummary" class="note">Click a BTC or ETH call/put selector to fetch its live OTM strikes.</p>
         </div>
-        <p id="segmentSummary" class="note">Selected segments apply the next time you start the strategy.</p>
+        <p id="segmentSummary" class="note"></p>
         <div id="trendStatus" class="trend-status"><div class="trend-badge trend-neutral"><strong>EMA trend</strong><span>Waiting for completed Delta candles.</span></div></div>
         <div style="display:flex;gap:10px;flex-wrap:wrap;margin:12px 0">
           <label id="lotsField" class="label">Lots for each selected segment<br><input id="lotsPerSegment" type="number" min="1" max="10000" step="1" value="1"></label>
