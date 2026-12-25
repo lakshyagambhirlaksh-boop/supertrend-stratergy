@@ -248,14 +248,17 @@ async function refresh() {
       $('positions').innerHTML = openPositions.length ? openPositions.map(p => {
       const riskTargetText = p.risk_reward_target == null ? 'Unavailable' : `${formatPrice(p.risk_reward_target)} USD`;
       const strikeValue = Number(p.strike);
-      const strikeText = `${p.direction === 'bullish' ? 'P' : 'C'} ${Number.isInteger(strikeValue) ? strikeValue.toFixed(0) : formatPrice(p.strike)} USD`;
+      const optionLetter = p.phase === 'hedge_only'
+        ? (p.hedge_option_type === 'put_options' ? 'P' : 'C')
+        : (p.direction === 'bullish' ? 'P' : 'C');
+      const strikeText = `${optionLetter} ${Number.isInteger(strikeValue) ? strikeValue.toFixed(0) : formatPrice(p.strike)} USD`;
       const entryText = p.entry_price == null ? 'Unavailable' : `${formatPrice(p.entry_price)} USD`;
       const pnlValue = p.unrealized_pnl == null ? NaN : Number(p.unrealized_pnl);
       const pnlText = Number.isFinite(pnlValue) ? formatPnl(pnlValue) : 'unavailable';
       const pnlClass = !Number.isFinite(pnlValue) || pnlValue === 0 ? 'pnl-flat' : pnlValue > 0 ? 'pnl-positive' : 'pnl-negative';
       const payoffText = p.payoff_review?.max_loss_pnl == null ? 'Starts 30 min after hedge' : formatPnl(p.payoff_review.max_loss_pnl);
       const hedgeStatus = p.hedge_status || 'NOT FILLED';
-      const hedgeLegs = ['FILLED', 'PARTIAL'].includes(hedgeStatus) && (p.hedge_legs || []).length
+      const hedgeLegs = ['FILLED', 'PARTIAL', 'NEXT EXPIRY OPEN'].includes(hedgeStatus) && (p.hedge_legs || []).length
         ? `<div class="trade-legs"><strong>Hedge positions</strong><br>${p.hedge_legs.map(leg => {
             const legPnl = leg.unrealized_pnl == null ? 'unavailable' : formatPnl(leg.unrealized_pnl);
             const legValue = leg.unrealized_pnl == null ? NaN : Number(leg.unrealized_pnl);
@@ -263,7 +266,8 @@ async function refresh() {
             const exitText = leg.exit_quote == null ? 'quote unavailable' : `${escapeHtml(leg.quote_side)} ${formatPrice(leg.exit_quote)}`;
             return `${escapeHtml(leg.label)}: ${escapeHtml(leg.side)} ${escapeHtml(leg.size)} · ${escapeHtml(leg.symbol)} · exit ${exitText} · <span class="${legClass}">${escapeHtml(legPnl)}</span>`;
           }).join('<br>')}</div>` : '';
-      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="trade-summary-grid"><div class="trade-hedge"><div class="trade-hedge-label">Hedge</div><div class="trade-hedge-value">${escapeHtml(hedgeStatus)}</div></div><div class="trade-right"><div><div class="trade-field-label">Strike</div><div class="trade-field-value">${strikeText}</div></div><div><div class="trade-field-label">Entry price</div><div class="trade-field-value">${entryText}</div></div><div><div class="trade-field-label">Target</div><div class="trade-field-value">${riskTargetText}</div></div><div><div class="trade-field-label">Running P&amp;L (bid/ask)</div><div class="trade-field-value ${pnlClass}">${escapeHtml(pnlText)}</div></div><div><div class="trade-field-label">Payoff maximum loss</div><div class="trade-field-value">${escapeHtml(payoffText)}</div></div></div>${hedgeLegs}</div></div>`;
+      const entryLabel = p.phase === 'hedge_only' ? 'Hedge entry price' : 'Entry price';
+      return `<div class="open-trade-card"><div class="open-trade-head"><strong class="open-trade-title">${escapeHtml(p.asset || p.symbol)}</strong></div><div class="trade-summary-grid"><div class="trade-hedge"><div class="trade-hedge-label">Hedge</div><div class="trade-hedge-value">${escapeHtml(hedgeStatus)}</div></div><div class="trade-right"><div><div class="trade-field-label">Strike</div><div class="trade-field-value">${strikeText}</div></div><div><div class="trade-field-label">${entryLabel}</div><div class="trade-field-value">${entryText}</div></div><div><div class="trade-field-label">Target</div><div class="trade-field-value">${p.phase === 'hedge_only' ? '—' : riskTargetText}</div></div><div><div class="trade-field-label">Running P&amp;L (bid/ask)</div><div class="trade-field-value ${pnlClass}">${escapeHtml(pnlText)}</div></div><div><div class="trade-field-label">Payoff maximum loss</div><div class="trade-field-value">${escapeHtml(payoffText)}</div></div></div>${hedgeLegs}</div></div>`;
       }).join('') : '<p class="note">No confirmed open strategy trades.</p>';
     }
     $('apiConnection').textContent = d.api_error ? 'DISCONNECTED' : 'CONNECTED';
@@ -1134,6 +1138,7 @@ def build_status_snapshot() -> dict[str, Any]:
                 "mark_price": trade.get("last_premium"),
                 "risk_reward_target": float(trade.get("entry_premium", 0)) * 0.2,
                 "phase": trade.get("phase", ""), "strike": option.get("strike"),
+                "hedge_option_type": trade.get("hedge_option_type"),
                 "payoff_review": trade.get("payoff_review"),
                 "confirmed_open": None,
                 "hedge_open": bool(trade.get("hedge_open")), "expiry": option.get("expiry"),
@@ -1171,7 +1176,7 @@ def build_status_snapshot() -> dict[str, Any]:
             tickers = get_live_tickers(leg_symbols)
             for position in positions:
                 leg_specs = [
-                    ("Sold option", position.get("symbol"), position.get("phase") != "entry_pending"),
+                    ("Sold option", position.get("symbol"), position.get("phase") not in ("entry_pending", "hedge_only")),
                     ("Futures", position.get("future_symbol"), position.get("future_filled_size", 0) > 0),
                     ("Hedge option", position.get("hedge_option_symbol"),
                      position.get("option_hedge_filled_size", 0) > 0),
@@ -1210,8 +1215,18 @@ def build_status_snapshot() -> dict[str, Any]:
                 else:
                     position["unrealized_pnl"] = None
                 position["hedge_legs"] = live_legs
+                if position.get("phase") == "hedge_only":
+                    hedge_position = delta_positions.get(str(position.get("hedge_option_symbol"))) or {}
+                    hedge_product = saved.get("trades", {}).get(position.get("asset"), {}).get("hedge_option") or {}
+                    position["strike"] = hedge_product.get("strike", position.get("strike"))
+                    hedge_entry = hedge_position.get("entry_price")
+                    position["entry_price"] = float(hedge_entry) if hedge_entry not in (None, "") else None
+                    position["risk_reward_target"] = None
+                    position["hedge_status"] = "NEXT EXPIRY OPEN"
                 hedge_filled_size = int(position.get("hedge_filled_size", 0))
-                if position.get("hedge_open"):
+                if position.get("phase") == "hedge_only":
+                    position["hedge_status"] = "NEXT EXPIRY OPEN"
+                elif position.get("hedge_open"):
                     position["hedge_status"] = "FILLED"
                 elif hedge_filled_size > 0:
                     position["hedge_status"] = "PARTIAL"

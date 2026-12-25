@@ -364,10 +364,17 @@ def future_product(asset: str) -> dict[str, Any]:
 def option_hedge_product(asset: str, option_type: str, strike: float,
                          expiry: datetime) -> dict[str, Any]:
     products, _ = get_products_and_tickers(asset)
+    next_expiries = [
+        e for p in products
+        if (e := expiry_value(p)) is not None and e.date() > expiry.date()
+    ]
+    if not next_expiries:
+        raise RuntimeError(f"Delta has no option expiry after {expiry.date()} for {asset} hedge.")
+    next_expiry = min(next_expiries)
     matches = []
     for p in products:
         e = expiry_value(p)
-        if not e or e.date() != expiry.date() or p.get("contract_type") != option_type:
+        if not e or e.date() != next_expiry.date() or p.get("contract_type") != option_type:
             continue
         try:
             same_strike = abs(float(p.get("strike_price")) - strike) < 1e-9
@@ -381,6 +388,7 @@ def option_hedge_product(asset: str, option_type: str, strike: float,
     return {"symbol": p["symbol"], "product_id": int(p["id"]),
             "tick_size": str(p.get("tick_size", "0.01")),
             "contract_type": str(p.get("contract_type", "perpetual_futures")),
+            "expiry": next_expiry.isoformat(), "strike": strike,
             "contract_value": str(p.get("contract_value", ""))}
 
 
@@ -595,6 +603,15 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
             save_state(state)
             trade = None
     if trade:
+        if trade.get("phase") == "hedge_only":
+            hedge_expiry = datetime.fromisoformat(trade["hedge_option"]["expiry"])
+            if hedge_expiry.tzinfo is None:
+                hedge_expiry = hedge_expiry.replace(tzinfo=IST)
+            if datetime.now(IST) >= hedge_expiry:
+                state.setdefault("trades", {}).pop(asset, None)
+                save_state(state)
+                status("OK", f"{asset}: next-expiry hedge option reached expiry; dashboard trade cycle complete.")
+            return
         latest_premium = ticks.get(trade["option"]["symbol"], {}).get("close")
         if latest_premium not in (None, "", 0, "0"):
             trade["last_premium"] = float(latest_premium)
@@ -683,7 +700,9 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                     if remaining <= 0:
                         trade["future"] = None
                 if not trade.get("future"):
-                    state["trades"].pop(asset, None)
+                    trade["phase"] = "hedge_only"
+                    trade["hedge_open"] = False
+                    trade["short_option_settled_at"] = datetime.now(IST).isoformat()
                     save_state(state)
             return
         if datetime.now(IST) >= expiry:
