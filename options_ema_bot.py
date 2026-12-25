@@ -846,6 +846,7 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
         sale_dates = future_expiries[:-1]
         if not sale_dates:
             raise RuntimeError(f"Delta has no sale expiry with a later expiry available to hedge {asset}.")
+        explicit_future_selection = False
         if selected_expiry:
             try:
                 chosen_date = date.fromisoformat(selected_expiry[:10])
@@ -853,13 +854,15 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                 raise RuntimeError("The saved sale expiry is invalid; choose an available sale expiry in the dashboard.") from exc
             if chosen_date in sale_dates:
                 effective_sale_date = chosen_date
+                explicit_future_selection = True
             elif chosen_date < sale_dates[0]:
                 effective_sale_date = sale_dates[0]
             else:
                 raise RuntimeError(f"Selected sale expiry {chosen_date.isoformat()} is unavailable for {asset}.")
         else:
             effective_sale_date = sale_dates[0]
-        scheduled_date = effective_sale_date - timedelta(days=1)
+        scheduled_date = (effective_sale_date - timedelta(days=1)
+                          if explicit_future_selection else now.date())
         if now.date() != scheduled_date or (now.hour, now.minute) < (17, 31):
             status("OK", f"{asset}: sale expiry {effective_sale_date.isoformat()} is scheduled for {scheduled_date.isoformat()} at 5:31 PM IST.")
             return
