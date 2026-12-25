@@ -115,9 +115,8 @@ PAGE = r'''<!doctype html>
     .trade-field-value { font-weight:700; overflow-wrap:anywhere; }
     .trade-legs { grid-column:1/-1; margin-top:4px; padding-top:9px; border-top:1px solid var(--line); color:var(--muted); font-size:13px; }
     .strike-selection { margin-top:16px; padding:12px; border:1px solid var(--line); border-radius:10px; background:#fffdf5; }
-    .strike-selection-row { display:grid; grid-template-columns:55px repeat(2,minmax(0,1fr)) auto auto; gap:8px; align-items:center; margin-top:8px; }
+    .strike-selection-row { display:grid; grid-template-columns:55px repeat(2,minmax(0,1fr)) auto; gap:8px; align-items:center; margin-top:8px; }
     .strike-selection-row select { width:100%; min-width:0; }
-    .strike-selection-row button { white-space:nowrap; }
     .pnl-positive { color:#07804b; font-weight:700; } .pnl-negative { color:#d21f3c; font-weight:700; } .pnl-flat { color:var(--muted); font-weight:700; }
     .close-trade.close-long { background:#c62848; border-color:#c62848; } .close-trade.close-long:hover { background:#a51f3b; }
     .close-trade.close-short { background:#075d40; border-color:#075d40; } .close-trade.close-short:hover { background:#064b34; }
@@ -136,7 +135,7 @@ PAGE = r'''<!doctype html>
     .activity-table th,.activity-table td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
     .activity-table th { color:var(--muted); font-weight:650; }
     .activity-entry { color:#087a53; font-weight:700; } .activity-exit { color:#b12d4b; font-weight:700; }
-    @media(max-width:760px) { .strike-selection-row { grid-template-columns:55px repeat(2,minmax(0,1fr)); } .strike-selection-row button { grid-column:span 1; } }
+    @media(max-width:760px) { .strike-selection-row { grid-template-columns:45px repeat(2,minmax(0,1fr)); } .strike-selection-row button { grid-column:2/-1; } }
     @media(max-width:650px) { .grid { grid-template-columns:1fr; } .wide,.connection-card { grid-column:auto; } .connection-grid { grid-template-columns:1fr; } .trade-summary-grid { grid-template-columns:1fr; } .trade-right { grid-template-columns:repeat(2,minmax(0,1fr)); } .topbar { align-items:flex-start; flex-direction:column; } .api-badge { text-align:left; } }
   </style>
 </head>
@@ -161,9 +160,9 @@ PAGE = r'''<!doctype html>
         <button id="submitSegments" onclick="submitSegments()">Submit segments</button>
         <div class="strike-selection">
           <div class="label">Manual option strike selection (OTM only)</div>
-          <div class="strike-selection-row"><strong>BTC</strong><select id="BTC-put-strike" aria-label="BTC bullish put strike" disabled><option value="AUTO">Put: automatic</option></select><select id="BTC-call-strike" aria-label="BTC bearish call strike" disabled><option value="AUTO">Call: automatic</option></select><button id="BTC-refresh-strikes" onclick="loadOtmStrikes('BTC')">Load OTM strikes</button><button id="BTC-save-strikes" onclick="saveStrikeSelection('BTC')">Save BTC</button></div>
-          <div class="strike-selection-row"><strong>ETH</strong><select id="ETH-put-strike" aria-label="ETH bullish put strike" disabled><option value="AUTO">Put: automatic</option></select><select id="ETH-call-strike" aria-label="ETH bearish call strike" disabled><option value="AUTO">Call: automatic</option></select><button id="ETH-refresh-strikes" onclick="loadOtmStrikes('ETH')">Load OTM strikes</button><button id="ETH-save-strikes" onclick="saveStrikeSelection('ETH')">Save ETH</button></div>
-          <p id="strikeSelectionSummary" class="note">Loading saved strike selectionsâ€¦</p>
+          <div class="strike-selection-row"><strong>BTC</strong><select id="BTC-put-strike" aria-label="BTC bullish put strike" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')"><option value="AUTO">Put: automatic</option></select><select id="BTC-call-strike" aria-label="BTC bearish call strike" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')"><option value="AUTO">Call: automatic</option></select><button id="BTC-save-strikes" onclick="saveStrikeSelection('BTC')">Save BTC</button></div>
+          <div class="strike-selection-row"><strong>ETH</strong><select id="ETH-put-strike" aria-label="ETH bullish put strike" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')"><option value="AUTO">Put: automatic</option></select><select id="ETH-call-strike" aria-label="ETH bearish call strike" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')"><option value="AUTO">Call: automatic</option></select><button id="ETH-save-strikes" onclick="saveStrikeSelection('ETH')">Save ETH</button></div>
+          <p id="strikeSelectionSummary" class="note">Click a BTC or ETH call/put selector to fetch its live OTM strikes.</p>
         </div>
         <p id="segmentSummary" class="note">Selected segments apply the next time you start the strategy.</p>
         <div id="trendStatus" class="note">EMA trend: waiting for Delta candles.</div>
@@ -205,6 +204,7 @@ let submittingLotSize = false;
 let segmentSelectionDirty = false;
 let submittingSegments = false;
 const strikeChoicesLoaded = {BTC:false, ETH:false};
+const strikeLoadPromises = {BTC:null, ETH:null};
 async function refresh() {
   if (refreshing) return;
   refreshing = true;
@@ -326,10 +326,9 @@ function setStrikeOptions(asset, optionType, strikes, selected) {
   select.disabled = false;
 }
 async function loadOtmStrikes(asset) {
-  const button = $(`${asset}-refresh-strikes`);
+  if (strikeChoicesLoaded[asset]) return true;
   const putSelect = $(strikeSelectId(asset, 'put'));
   const callSelect = $(strikeSelectId(asset, 'call'));
-  button.disabled = true;
   $('strikeSelectionSummary').className = 'note';
   $('strikeSelectionSummary').textContent = `Loading live ${asset} OTM strikesâ€¦`;
   try {
@@ -342,10 +341,19 @@ async function loadOtmStrikes(asset) {
     setStrikeOptions(asset, 'call', d.calls || [], selectedCall);
     strikeChoicesLoaded[asset] = true;
     $('strikeSelectionSummary').textContent = `${asset}: spot ${formatPrice(d.spot)} USD · nearest expiry ${d.expiry}. Only currently OTM strikes are listed.`;
+    return true;
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
     $('strikeSelectionSummary').textContent = e.message || `Could not load ${asset} OTM strikes.`;
-  } finally { button.disabled = false; }
+    return false;
+  }
+}
+async function ensureOtmStrikes(asset) {
+  if (strikeChoicesLoaded[asset]) return true;
+  if (!strikeLoadPromises[asset]) {
+    strikeLoadPromises[asset] = loadOtmStrikes(asset).finally(() => { strikeLoadPromises[asset] = null; });
+  }
+  return await strikeLoadPromises[asset];
 }
 async function loadSavedStrikeSelections() {
   try {
@@ -357,7 +365,6 @@ async function loadSavedStrikeSelections() {
       $(strikeSelectId(asset, 'put')).dataset.saved = selection.put == null ? 'AUTO' : String(selection.put);
       $(strikeSelectId(asset, 'call')).dataset.saved = selection.call == null ? 'AUTO' : String(selection.call);
     }
-    await Promise.all(['BTC','ETH'].map(loadOtmStrikes));
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
     $('strikeSelectionSummary').textContent = e.message || 'Could not load saved strike settings.';
@@ -365,9 +372,8 @@ async function loadSavedStrikeSelections() {
 }
 async function saveStrikeSelection(asset) {
   if (!strikeChoicesLoaded[asset]) {
-    $('strikeSelectionSummary').className = 'note error';
-    $('strikeSelectionSummary').textContent = `Load the current ${asset} OTM strikes before saving.`;
-    return;
+    const loaded = await ensureOtmStrikes(asset);
+    if (!loaded) return;
   }
   const button = $(`${asset}-save-strikes`);
   button.disabled = true;
