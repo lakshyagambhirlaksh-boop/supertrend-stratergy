@@ -186,10 +186,6 @@ PAGE = r'''<!doctype html>
       <div class="label">Open strategy trades</div>
       <div id="positions"><p class="note">Loading positionsâ€¦</p></div>
     </section>
-    <section class="card wide">
-      <div class="label">Strategy rules</div>
-      <p class="note">At 5:31 PM IST, the bot can open one new option trade per asset using the latest completed EMA 9/21 direction: bullish sells an OTM put; bearish sells an OTM call. It uses the nearest expiry. Automatic strike selection requires at least 1% OTM and last premium above ETH $3 / BTC $100; a manually selected OTM strike bypasses those filters. Buy it back after 80% premium decay unless the futures hedge fills. Ten seconds after the option sale fills, place a GTC futures stop-limit with ETH trigger/limit $1 apart and BTC trigger/limit $10 apart. If the decay target hits first, cancel that stop and buy back the option. When the futures stop-limit fills, buy the same-strike opposite option at the next expiry. At 5:30 PM IST expiry, close the futures and keep tracking the next-expiry hedge while the next day's 5:31 PM entry opens.</p>
-    </section>
     <section class="card connection-card">
       <div class="connection-grid">
         <div><div class="label">Public IP address used for Delta</div><div id="publicIp" class="connection-value">Checkingâ€¦</div></div>
