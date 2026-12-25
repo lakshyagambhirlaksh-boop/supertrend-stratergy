@@ -326,7 +326,7 @@ def selected_strike(asset: str, direction: str) -> float | None:
 def selected_sale_expiry(asset: str) -> str | None:
     try:
         saved = json.loads(STRIKE_SELECTION_PATH.read_text(encoding="utf-8"))
-        value = (saved.get(asset) or {}).get("sale_expiry")
+        value = saved.get("sale_expiry")
         return str(value) if value not in (None, "", "AUTO") else None
     except (OSError, ValueError, TypeError, AttributeError):
         return None

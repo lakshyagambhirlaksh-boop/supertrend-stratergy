@@ -166,10 +166,12 @@ PAGE = r'''<!doctype html>
         </div>
         <button id="submitSegments" onclick="submitSegments()">Submit segments</button>
         <div class="strike-selection">
-          <div class="label">Manual option strike selection (OTM only)</div>
-          <div class="strike-selection-row"><strong>BTC</strong><select id="BTC-sale-expiry" aria-label="BTC option sale expiry" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')" onchange="changeSaleExpiry('BTC')"><option value="AUTO">Nearest available sale expiry</option></select><select id="BTC-strike" aria-label="BTC manual OTM option strike or automatic" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')"><option value="AUTO">Automatic selection</option></select><button id="BTC-save-strike" onclick="saveStrikeSelection('BTC')">Save BTC</button></div>
-          <div class="strike-selection-row"><strong>ETH</strong><select id="ETH-sale-expiry" aria-label="ETH option sale expiry" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')" onchange="changeSaleExpiry('ETH')"><option value="AUTO">Nearest available sale expiry</option></select><select id="ETH-strike" aria-label="ETH manual OTM option strike or automatic" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')"><option value="AUTO">Automatic selection</option></select><button id="ETH-save-strike" onclick="saveStrikeSelection('ETH')">Save ETH</button></div>
-          <p id="strikeSelectionSummary" class="note">Choose the option expiry to sell, then one OTM put/call strike or Automatic for each coin.</p>
+          <div class="label">Expiry to sell (applies to BTC and ETH)</div>
+          <div class="strike-selection-row"><select id="sale-expiry" aria-label="Shared option sale expiry"><option value="AUTO">Nearest available sale expiry</option></select><button id="save-sale-expiry" onclick="saveSaleExpiry()">Save sale expiry</button></div>
+          <div class="label" style="margin-top:10px">Manual option strike selection (OTM only)</div>
+          <div class="strike-selection-row"><strong>BTC</strong><select id="BTC-strike" aria-label="BTC manual OTM option strike or automatic" onfocus="ensureOtmStrikes('BTC')" onpointerdown="ensureOtmStrikes('BTC')"><option value="AUTO">Automatic selection</option></select><button id="BTC-save-strike" onclick="saveStrikeSelection('BTC')">Save BTC</button></div>
+          <div class="strike-selection-row"><strong>ETH</strong><select id="ETH-strike" aria-label="ETH manual OTM option strike or automatic" onfocus="ensureOtmStrikes('ETH')" onpointerdown="ensureOtmStrikes('ETH')"><option value="AUTO">Automatic selection</option></select><button id="ETH-save-strike" onclick="saveStrikeSelection('ETH')">Save ETH</button></div>
+          <p id="strikeSelectionSummary" class="note">Choose one sale expiry for both assets, then choose each asset's OTM strike or Automatic.</p>
         </div>
         <p id="segmentSummary" class="note"></p>
         <div id="trendStatus" class="trend-status"><div class="trend-badge trend-neutral"><strong>EMA trend</strong><span>Waiting for completed Delta candles.</span></div></div>
@@ -320,15 +322,16 @@ function selectedSymbols() {
     document.querySelector(`.segment-check[value="${symbol}"]`).checked);
 }
 function strikeSelectId(asset) { return `${asset}-strike`; }
-function saleExpirySelectId(asset) { return `${asset}-sale-expiry`; }
-function setSaleExpiryOptions(asset, expiries, selected) {
-  const select = $(saleExpirySelectId(asset));
+let sharedSaleExpiries = {BTC:[], ETH:[]};
+function setSharedSaleExpiryOptions(saved = 'AUTO') {
+  const common = sharedSaleExpiries.BTC.filter(expiry => sharedSaleExpiries.ETH.includes(expiry));
+  const select = $('sale-expiry');
   select.replaceChildren(new Option('Nearest available sale expiry', 'AUTO'));
-  for (const expiry of expiries) {
+  for (const expiry of common) {
     const label = new Date(`${expiry}T00:00:00Z`).toLocaleDateString('en-IN', {day:'2-digit', month:'short', year:'numeric', timeZone:'UTC'});
     select.add(new Option(label, expiry));
   }
-  select.value = selected && [...select.options].some(option => option.value === selected) ? selected : 'AUTO';
+  select.value = saved && [...select.options].some(option => option.value === saved) ? saved : 'AUTO';
 }
 function setStrikeOptions(asset, puts, calls, selected) {
   const select = $(strikeSelectId(asset));
@@ -342,29 +345,28 @@ function setStrikeOptions(asset, puts, calls, selected) {
   callGroup.label = 'OTM calls';
   for (const strike of calls) callGroup.append(new Option(`C ${formatPrice(strike)} USD · OTM`, `call:${strike}`));
   select.add(callGroup);
-  select.value = selected && [...select.options].some(option => option.value === selected)
-    ? selected : 'AUTO';
+  select.value = selected && [...select.options].some(option => option.value === selected) ? selected : 'AUTO';
   select.disabled = false;
 }
-async function loadOtmStrikes(asset, requestedExpiry = null) {
+async function loadOtmStrikes(asset, requestedExpiry = ($('sale-expiry').dataset.saved || $('sale-expiry').value)) {
   if (strikeChoicesLoaded[asset]) return true;
-  const select = $(strikeSelectId(asset));
   $('strikeSelectionSummary').className = 'note';
-  $('strikeSelectionSummary').textContent = `Loading live ${asset} OTM strikesâ€¦`;
+  $('strikeSelectionSummary').textContent = `Loading live ${asset} OTM strikes and shared expiry choices…`;
   try {
-    const expiryParam = requestedExpiry == null ? '' : `&sale_expiry=${encodeURIComponent(requestedExpiry)}`;
+    const expiryParam = `&sale_expiry=${encodeURIComponent(requestedExpiry || 'AUTO')}`;
     const r = await fetch(`/api/otm-strikes?asset=${encodeURIComponent(asset)}${expiryParam}`, {cache:'no-store'});
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || `Could not load ${asset} strikes.`);
-    const expiryChoice = requestedExpiry == null ? (d.selection?.sale_expiry || 'AUTO') : requestedExpiry;
-    setSaleExpiryOptions(asset, d.sale_expiries || [], expiryChoice);
+    sharedSaleExpiries[asset] = d.sale_expiries || [];
+    const selectedExpiry = $('sale-expiry').dataset.saved || 'AUTO';
+    setSharedSaleExpiryOptions(selectedExpiry);
     const saved = d.selection || {};
-    const savedValue = saved.kind && saved.kind !== 'auto' && saved.strike != null
-      ? `${saved.kind}:${saved.strike}` : 'AUTO';
+    const savedValue = saved.kind && saved.kind !== 'auto' && saved.strike != null ? `${saved.kind}:${saved.strike}` : 'AUTO';
+    const select = $(strikeSelectId(asset));
     const selected = select.value !== 'AUTO' ? select.value : (select.dataset.saved || savedValue);
     setStrikeOptions(asset, d.puts || [], d.calls || [], selected);
     strikeChoicesLoaded[asset] = true;
-    $('strikeSelectionSummary').textContent = `${asset}: selected sale expiry ${d.sale_expiry}. Listed strikes also have the required same-strike option in the following expiry.`;
+    $('strikeSelectionSummary').textContent = `One sale expiry applies to both BTC and ETH. The following expiry is paired automatically for the same-strike hedge.`;
     return true;
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
@@ -374,60 +376,61 @@ async function loadOtmStrikes(asset, requestedExpiry = null) {
 }
 async function ensureOtmStrikes(asset) {
   if (strikeChoicesLoaded[asset]) return true;
-  if (!strikeLoadPromises[asset]) {
-    strikeLoadPromises[asset] = loadOtmStrikes(asset).finally(() => { strikeLoadPromises[asset] = null; });
-  }
+  if (!strikeLoadPromises[asset]) strikeLoadPromises[asset] = loadOtmStrikes(asset).finally(() => { strikeLoadPromises[asset] = null; });
   return await strikeLoadPromises[asset];
 }
-async function changeSaleExpiry(asset) {
-  if (strikeLoadPromises[asset]) await strikeLoadPromises[asset];
-  strikeChoicesLoaded[asset] = false;
-  const expiry = $(saleExpirySelectId(asset)).value;
-  strikeLoadPromises[asset] = loadOtmStrikes(asset, expiry).finally(() => { strikeLoadPromises[asset] = null; });
-  await strikeLoadPromises[asset];
+async function changeSaleExpiry() {
+  $('sale-expiry').dataset.saved = $('sale-expiry').value;
+  for (const asset of ['BTC','ETH']) strikeChoicesLoaded[asset] = false;
+  await Promise.all(['BTC','ETH'].map(asset => ensureOtmStrikes(asset)));
+  $('sale-expiry').dataset.saved = $('sale-expiry').value;
+  $('strikeSelectionSummary').textContent = `Selected sale expiry ${$('sale-expiry').value === 'AUTO' ? 'nearest available' : $('sale-expiry').selectedOptions[0].text}. This applies to BTC and ETH; each hedge uses the following expiry automatically.`;
 }
 async function loadSavedStrikeSelections() {
   try {
     const r = await fetch('/api/strike-selection', {cache:'no-store'});
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || 'Could not read saved strike selections.');
+    $('sale-expiry').dataset.saved = d.sale_expiry || 'AUTO';
     for (const asset of ['BTC','ETH']) {
       const selection = d.selection?.[asset] || {};
-      $(strikeSelectId(asset)).dataset.saved = selection.kind && selection.kind !== 'auto' && selection.strike != null
-        ? `${selection.kind}:${selection.strike}` : 'AUTO';
-      $(saleExpirySelectId(asset)).dataset.saved = selection.sale_expiry || 'AUTO';
+      $(strikeSelectId(asset)).dataset.saved = selection.kind && selection.kind !== 'auto' && selection.strike != null ? `${selection.kind}:${selection.strike}` : 'AUTO';
     }
+    await Promise.all(['BTC','ETH'].map(asset => ensureOtmStrikes(asset)));
+    setSharedSaleExpiryOptions(d.sale_expiry || 'AUTO');
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
     $('strikeSelectionSummary').textContent = e.message || 'Could not load saved strike settings.';
   }
 }
+async function saveSaleExpiry() {
+  const button = $('save-sale-expiry');
+  button.disabled = true;
+  try {
+    const selected = $('sale-expiry').value === 'AUTO' ? null : $('sale-expiry').value;
+    const r = await fetch('/api/sale-expiry', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({sale_expiry:selected})});
+    const d = await r.json();
+    if (!r.ok) throw new Error(d.error || 'Could not save sale expiry.');
+    $('sale-expiry').dataset.saved = d.sale_expiry || 'AUTO';
+    $('strikeSelectionSummary').textContent = `Sale expiry ${d.sale_expiry || 'nearest available'} saved for both BTC and ETH. Each hedge uses the following expiry automatically.`;
+  } catch (e) {
+    $('strikeSelectionSummary').className = 'note error';
+    $('strikeSelectionSummary').textContent = e.message || 'Could not save sale expiry.';
+  } finally { button.disabled = false; }
+}
 async function saveStrikeSelection(asset) {
-  if (!strikeChoicesLoaded[asset]) {
-    const loaded = await ensureOtmStrikes(asset);
-    if (!loaded) return;
-  }
+  if (!strikeChoicesLoaded[asset] && !(await ensureOtmStrikes(asset))) return;
   const button = $(`${asset}-save-strike`);
   button.disabled = true;
-  $('strikeSelectionSummary').className = 'note';
-  $('strikeSelectionSummary').textContent = `Saving ${asset} strike selectionâ€¦`;
   const raw = $(strikeSelectId(asset)).value;
   const [kind, strike] = raw === 'AUTO' ? ['auto', null] : raw.split(':');
-  const selection = {
-    kind,
-    strike: strike == null ? null : Number(strike),
-    sale_expiry: $(saleExpirySelectId(asset)).value === 'AUTO' ? null : $(saleExpirySelectId(asset)).value,
-  };
   try {
-    const r = await fetch('/api/strike-selection', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset, ...selection})});
+    const r = await fetch('/api/strike-selection', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({asset, kind, strike: strike == null ? null : Number(strike)})});
     const d = await r.json();
     if (!r.ok) throw new Error(d.error || `Could not save ${asset} strike selection.`);
     $(strikeSelectId(asset)).dataset.saved = raw;
-    $(saleExpirySelectId(asset)).dataset.saved = selection.sale_expiry || 'AUTO';
-    const detail = selection.kind === 'auto'
-      ? 'Automatic selection.'
-      : `${selection.kind === 'put' ? 'Bullish put' : 'Bearish call'}: ${formatPrice(selection.strike)} USD.`;
-    $('strikeSelectionSummary').textContent = `${asset} saved for the next entry. Sale expiry: ${selection.sale_expiry || 'nearest available'}. ${detail} The next expiry hedge keeps the same strike.`;
+    const detail = kind === 'auto' ? 'Automatic selection.' : `${kind === 'put' ? 'Bullish put' : 'Bearish call'}: ${formatPrice(strike)} USD.`;
+    $('strikeSelectionSummary').textContent = `${asset} strike saved for the next entry. ${detail} The shared sale expiry applies to both assets.`;
   } catch (e) {
     $('strikeSelectionSummary').className = 'note error';
     $('strikeSelectionSummary').textContent = e.message || `Could not save ${asset} strike selection.`;
@@ -560,6 +563,7 @@ $('selectAllSegments').addEventListener('change', () => {
   updateLotVisibility();
 });
 $("lotsPerSegment").addEventListener('input', () => { lotSizeDirty = true; updateLotSummary(); });
+$('sale-expiry').addEventListener('change', changeSaleExpiry);
 refresh(); loadSavedStrikeSelections(); setInterval(refresh, 2000);
 </script>
 </body></html>'''
@@ -999,27 +1003,48 @@ def read_strike_selections() -> dict[str, dict[str, Any]]:
     for asset in ("BTC", "ETH"):
         row = saved.get(asset, {}) if isinstance(saved, dict) else {}
         if row.get("kind") in ("put", "call") and row.get("strike") not in (None, ""):
-            result[asset] = {"kind": row["kind"], "strike": float(row["strike"]),
-                             "sale_expiry": row.get("sale_expiry")}
+            result[asset] = {"kind": row["kind"], "strike": float(row["strike"])}
             continue
         # Read the previous two-selector format without keeping two choices.
         old_put = row.get("put")
         old_call = row.get("call")
         if old_put not in (None, "") and old_call in (None, ""):
-            result[asset] = {"kind": "put", "strike": float(old_put),
-                             "sale_expiry": row.get("sale_expiry")}
+            result[asset] = {"kind": "put", "strike": float(old_put)}
         elif old_call not in (None, "") and old_put in (None, ""):
-            result[asset] = {"kind": "call", "strike": float(old_call),
-                             "sale_expiry": row.get("sale_expiry")}
+            result[asset] = {"kind": "call", "strike": float(old_call)}
         else:
-            result[asset] = {"kind": "auto", "strike": None,
-                             "sale_expiry": row.get("sale_expiry")}
+            result[asset] = {"kind": "auto", "strike": None}
     return result
 
 
 def write_strike_selections(selections: dict[str, dict[str, Any]]) -> None:
+    try:
+        saved = json.loads(STRIKE_SELECTION_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    saved.update(selections)
     temporary = STRIKE_SELECTION_PATH.with_suffix(".tmp")
-    temporary.write_text(json.dumps(selections, separators=(",", ":")), encoding="utf-8")
+    temporary.write_text(json.dumps(saved, separators=(",", ":")), encoding="utf-8")
+    temporary.replace(STRIKE_SELECTION_PATH)
+
+
+def read_sale_expiry() -> str | None:
+    try:
+        saved = json.loads(STRIKE_SELECTION_PATH.read_text(encoding="utf-8"))
+        value = saved.get("sale_expiry") if isinstance(saved, dict) else None
+        return str(value) if value not in (None, "", "AUTO") else None
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def write_sale_expiry(value: str | None) -> None:
+    try:
+        saved = json.loads(STRIKE_SELECTION_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        saved = {}
+    saved["sale_expiry"] = value
+    temporary = STRIKE_SELECTION_PATH.with_suffix(".tmp")
+    temporary.write_text(json.dumps(saved, separators=(",", ":")), encoding="utf-8")
     temporary.replace(STRIKE_SELECTION_PATH)
 
 
@@ -1441,7 +1466,7 @@ def status():
 
 @app.get("/api/strike-selection")
 def get_strike_selection():
-    return jsonify(ok=True, selection=read_strike_selections())
+    return jsonify(ok=True, selection=read_strike_selections(), sale_expiry=read_sale_expiry())
 
 
 @app.get("/api/otm-strikes")
@@ -1455,13 +1480,34 @@ def get_otm_strikes():
         if explicit_expiry == "AUTO":
             requested_expiry = None
         elif explicit_expiry is None:
-            requested_expiry = read_strike_selections().get(asset, {}).get("sale_expiry")
+            requested_expiry = read_sale_expiry()
         chain = live_otm_strikes(asset, requested_expiry,
                                  strict_sale_expiry=explicit_expiry not in (None, "", "AUTO"))
     except Exception as exc:
         log.warning("Could not load %s OTM strikes: %s", asset, exc)
         return jsonify(error=f"Could not load live {asset} OTM strikes: {exc}"), 502
     return jsonify(ok=True, asset=asset, selection=read_strike_selections().get(asset, {}), **chain)
+
+
+@app.post("/api/sale-expiry")
+def save_shared_sale_expiry():
+    body = request.get_json(silent=True) or {}
+    selected_expiry = body.get("sale_expiry")
+    if selected_expiry in (None, "", "AUTO"):
+        write_sale_expiry(None)
+        return jsonify(ok=True, sale_expiry=None)
+    try:
+        # Validate that the same sale expiry and a following hedge expiry exist for both assets.
+        for asset in ("BTC", "ETH"):
+            live_otm_strikes(asset, str(selected_expiry), strict_sale_expiry=True)
+    except Exception as exc:
+        return jsonify(error=f"That sale expiry is not available for both BTC and ETH: {exc}"), 400
+    try:
+        write_sale_expiry(str(selected_expiry)[:10])
+    except OSError as exc:
+        log.exception("Could not save shared sale expiry")
+        return jsonify(error=f"Could not save sale expiry: {exc}"), 500
+    return jsonify(ok=True, sale_expiry=str(selected_expiry)[:10])
 
 
 @app.post("/api/strike-selection")
@@ -1471,22 +1517,17 @@ def save_strike_selection():
     if asset not in ("BTC", "ETH"):
         return jsonify(error="Choose BTC or ETH."), 400
     try:
-        selected_expiry = body.get("sale_expiry")
-        chain = live_otm_strikes(
-            asset, selected_expiry,
-            strict_sale_expiry=selected_expiry not in (None, "", "AUTO"),
-        )
+        selected_expiry = read_sale_expiry()
+        chain = live_otm_strikes(asset, selected_expiry)
         kind = str(body.get("kind", "auto")).lower()
         if kind == "auto":
-            selection = {"kind": "auto", "strike": None,
-                         "sale_expiry": selected_expiry if selected_expiry not in (None, "", "AUTO") else None}
+            selection = {"kind": "auto", "strike": None}
         elif kind in ("put", "call"):
             strike = float(body.get("strike"))
             allowed = {float(value) for value in chain[f"{kind}s"]}
             if strike not in allowed:
                 raise ValueError(f"{strike:g} is no longer an available shared OTM {kind} strike. Refresh the strike list and choose an available strike.")
-            selection = {"kind": kind, "strike": strike,
-                         "sale_expiry": selected_expiry if selected_expiry not in (None, "", "AUTO") else None}
+            selection = {"kind": kind, "strike": strike}
         else:
             raise ValueError("Choose an OTM put, Automatic selection, or an OTM call.")
     except (TypeError, ValueError) as exc:
@@ -1712,4 +1753,3 @@ if __name__ == "__main__":
     threading.Thread(target=bot_watchdog, name="strategy-watchdog", daemon=True).start()
     threading.Thread(target=refresh_status_cache, name="delta-status-cache", daemon=True).start()
     app.run(host=HOST, port=PORT, debug=False, threaded=True, use_reloader=False)
-
