@@ -177,7 +177,7 @@ PAGE = r'''<!doctype html>
           <label id="lotsField" class="label">Lots for each selected segment<br><input id="lotsPerSegment" type="number" min="1" max="10000" step="1" value="1"></label>
         </div>
         <button id="submitLots" onclick="submitLotSize()">Submit lot size</button>
-        <p id="lotSummary" class="note">Each selected segment: 1 lot. Saved lot size applies on the next start and does not change open positions.</p>
+        <p id="lotSummary" class="note"></p>
         <button id="start" class="start" onclick="startBot()">Start live strategy</button>
         <button id="stop" class="stop" onclick="stopBot()">Stop strategy</button>
       </div>
@@ -243,7 +243,6 @@ async function refresh() {
       $('selectAllSegments').checked = active.length === segmentCount;
       $('selectAllSegments').indeterminate = active.length > 0 && active.length < segmentCount;
     }
-    updateLotSummary();
     updateLotVisibility();
     const trendRows = Object.entries(d.trends || {});
     $('trendStatus').innerHTML = trendRows.length
@@ -435,9 +434,7 @@ async function submitSegments() {
 }
 function updateLotVisibility() {}
 function updateLotSummary(message) {
-  const lots = Number($('lotsPerSegment').value);
-  const count = selectedSymbols().length;
-  $('lotSummary').textContent = message || `Each selected segment: ${Number.isInteger(lots) && lots > 0 ? lots : 'â€”'} lot${lots === 1 ? '' : 's'} (${count} segment${count === 1 ? '' : 's'} selected). This setting applies when you next start the strategy.`;
+  $('lotSummary').textContent = message || '';
 }
 async function submitLotSize() {
   const symbols = selectedSymbols();
@@ -460,7 +457,7 @@ async function submitLotSize() {
     }
     lotSizeDirty = false;
     $('lotsPerSegment').value = d.lots_per_segment;
-    updateLotSummary(`Saved: ${lots} lot${lots === 1 ? '' : 's'} per selected segment. Applies on the next start; current positions and the running bot are unchanged.`);
+    updateLotSummary(`Lot size saved: ${lots}.`);
   } catch (e) {
     $('lotSummary').className = 'note error';
     updateLotSummary('Could not reach the dashboard to save the lot size.');
