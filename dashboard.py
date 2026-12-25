@@ -189,7 +189,6 @@ PAGE = r'''<!doctype html>
         <div><div class="label">Public IP address used for Delta</div><div id="publicIp" class="connection-value">Checkingâ€¦</div></div>
         <div><div class="label">Delta account balance (INR)</div><div id="accountBalance" class="connection-value">LoadingÃ¢â‚¬Â¦</div></div>
       </div>
-      <p class="note">If your Delta API key has an IP whitelist, add this public IP address there.</p>
     </section>
     <section class="card wide">
       <div class="label">Recent trade activity</div>
