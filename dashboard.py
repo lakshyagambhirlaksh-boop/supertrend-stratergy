@@ -92,7 +92,7 @@ PAGE = r'''<!doctype html>
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Delta BTC/ETH Options EMA Strategy</title>
+  <title>Naked Sell Hedge</title>
   <style>
     :root { color-scheme: light; --bg:#e8c96f; --panel:#fff8e5; --line:#d6b858; --muted:#75602b; --text:#3d300e; --green:#08784f; --red:#c62848; --blue:#315fba; }
     * { box-sizing:border-box; } body { margin:0; font:15px/1.5 system-ui,Segoe UI,sans-serif; background:var(--bg); color:var(--text); }
@@ -149,7 +149,7 @@ PAGE = r'''<!doctype html>
 </head>
 <body><main>
   <div class="topbar">
-    <div><h1>Delta BTC/ETH Options EMA Strategy</h1><p class="sub">BTC and ETH options with futures hedging Â· completed EMA 9/21 trend Â· save-triggered entry or expiry-cycle entry at 5:31 PM IST</p></div>
+    <div><h1>Naked Sell Hedge</h1><p class="sub">BTC and ETH options with futures hedging Â· completed EMA 9/21 trend Â· save-triggered entry or expiry-cycle entry at 5:31 PM IST</p></div>
     <div class="api-badge"><div class="label">Delta API key</div><div id="apiConnection" class="connection-value">Checkingâ€¦</div></div>
   </div>
   <div class="grid">

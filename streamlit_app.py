@@ -23,7 +23,7 @@ for key in ("DELTA_API_KEY", "DELTA_API_SECRET", "DELTA_API_BASE", "ENABLE_LIVE_
     except Exception:
         pass
 
-st.set_page_config(page_title="Delta BTC/ETH Options EMA Strategy", layout="wide")
+st.set_page_config(page_title="Naked Sell Hedge", layout="wide")
 st.markdown("""
 <style>
 .stApp { background:#e8c96f; color:#3d300e; }
@@ -35,7 +35,7 @@ div[data-testid="stVerticalBlockBorderWrapper"] { background:#fff8e5; border:1px
 if "options_bot" not in st.session_state:
     st.session_state.options_bot = None
 
-st.title("Delta BTC/ETH Options EMA Strategy")
+st.title("Naked Sell Hedge")
 st.caption("BTC and ETH options with futures hedging · completed EMA 9/21 trend · nearest expiry")
 
 live = os.getenv("ENABLE_LIVE_TRADING", "false").lower() == "true"

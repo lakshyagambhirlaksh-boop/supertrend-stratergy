@@ -1,4 +1,4 @@
-# Delta BTC/ETH Options EMA Strategy
+# Naked Sell Hedge
 
 The dashboard keeps the existing gold layout and controls BTC and ETH options with a futures hedge.
 

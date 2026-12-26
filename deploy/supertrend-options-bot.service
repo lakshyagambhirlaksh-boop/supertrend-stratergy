@@ -1,5 +1,5 @@
 [Unit]
-Description=Delta BTC/ETH Options EMA Trading Bot
+Description=Naked Sell Hedge Trading Bot
 After=network-online.target
 Wants=network-online.target
 StartLimitIntervalSec=0

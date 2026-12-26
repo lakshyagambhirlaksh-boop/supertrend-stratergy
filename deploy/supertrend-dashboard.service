@@ -1,5 +1,5 @@
 [Unit]
-Description=Delta BTC/ETH Options EMA Dashboard
+Description=Naked Sell Hedge Dashboard
 After=network-online.target
 Wants=network-online.target
 
