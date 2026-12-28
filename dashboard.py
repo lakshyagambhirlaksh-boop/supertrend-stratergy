@@ -152,7 +152,7 @@ PAGE = r'''<!doctype html>
     .calc-grid input,.calc-grid select { display:block; width:100%; margin-top:5px; }
     .calc-result { margin-top:14px; padding:13px; border:1px solid var(--line); border-radius:10px; background:#fffdf5; }
     .calc-result-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px 16px; }
-    .calc-payoff { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin-top:12px; }
+    .calc-payoff { display:grid; grid-template-columns:minmax(0,1fr); gap:10px; margin-top:12px; }
     .calc-payoff-box { padding:11px 12px; border:1px solid var(--line); border-radius:9px; background:#fff; }
     .calc-payoff-box strong { display:block; font-size:18px; margin-top:3px; }
     .calc-result strong { overflow-wrap:anywhere; }
@@ -223,8 +223,8 @@ PAGE = r'''<!doctype html>
         <label for="calcOption">Option to sell<select id="calcOption"><option value="call">Call</option><option value="put">Put</option></select></label>
         <label for="calcStrike">Strike (USD)<input id="calcStrike" type="number" min="0" step="any" placeholder="Example: 1700"></label>
         <label for="calcLots">Lots<input id="calcLots" type="number" min="1" step="1" value="1"></label>
-        <label for="calcPremium">Sale premium (USD; needed for payoff)<input id="calcPremium" type="number" min="0" step="any" placeholder="Example: 94"></label>
-        <label for="calcHedgePremium">Hedge option premium (USD; optional)<input id="calcHedgePremium" type="number" min="0" step="any" placeholder="Premium when hedge is bought"></label>
+        <label for="calcPremium">Sale premium per option (USD)<input id="calcPremium" type="number" min="0" step="any" placeholder="Example: 94"></label>
+        <label for="calcHedgePremium">Next-expiry hedge premium per option (USD)<input id="calcHedgePremium" type="number" min="0" step="any" placeholder="Premium when hedge is bought"></label>
       </div>
       <button type="button" onclick="calculateHedge()" style="margin-top:12px">Calculate hedge</button>
       <div id="calcResult" class="calc-result" aria-live="polite"><span class="note">Enter a strike and sale premium, then calculate.</span></div>
@@ -657,25 +657,21 @@ async function calculateHedge() {
     result.innerHTML = '<span class="error">The entered strike is too low for these strategy stop offsets.</span>';
     return;
   }
-  let targetLine = 'Enter the sale premium to calculate the automatic 55% decay target.';
   if (premiumRaw !== '') {
     const premium = Number(premiumRaw);
     if (!Number.isFinite(premium) || premium <= 0) {
-      result.innerHTML = '<span class="error">Premium must be greater than zero, or left blank.</span>';
+      result.innerHTML = '<span class="error">Sale premium must be greater than zero, or left blank.</span>';
       return;
     }
-    targetLine = `55% decay target premium: $${(premium * 0.45).toFixed(2)} per option`;
   }
   const fmt = value => Number.isInteger(value) ? value.toFixed(0) : value.toFixed(2);
   const contractValues = expiryData.contract_values?.[option] || {};
   const contractValueEntry = Object.entries(contractValues).find(([key]) => Math.abs(Number(key) - strike) < 1e-9);
   const contractValue = contractValueEntry ? Number(contractValueEntry[1]) : NaN;
-  let payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Profit at 55% decay target</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Conditional max loss after both hedges fill</span><strong>Enter both premiums</strong></div><div class="calc-payoff-box"><span class="label">Hedge option cost if futures fills</span><strong>Enter hedge premium</strong></div></div>';
+  let payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Maximum loss after both strategy hedges fill</span><strong>Enter sale and hedge premiums</strong></div></div>';
   if (premiumRaw !== '' && Number.isFinite(contractValue) && contractValue > 0) {
     const premium = Number(premiumRaw);
     const scale = lots * contractValue;
-    const fullPremiumProfit = premium * scale;
-    const targetProfit = premium * 0.55 * scale;
     const hedgeKind = option === 'call' ? 'put' : 'call';
     const hedgeValues = expiryData.hedge_contract_values?.[hedgeKind] || {};
     const hedgeValueEntry = Object.entries(hedgeValues).find(([key]) => Math.abs(Number(key) - strike) < 1e-9);
@@ -683,10 +679,7 @@ async function calculateHedge() {
     const futureContractValue = Number(expiryData.future_contract_value);
     const hedgePremiumRaw = $('calcHedgePremium').value;
     const hedgePremium = hedgePremiumRaw === '' ? null : Number(hedgePremiumRaw);
-    const hedgeCost = hedgePremium === null || !Number.isFinite(hedgePremium) || hedgePremium < 0 || !Number.isFinite(hedgeContractValue)
-      ? null : hedgePremium * lots * hedgeContractValue;
     const formatUsd = value => `$${value.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})}`;
-    const hedgeCostText = hedgeCost === null ? 'Enter hedge premium' : formatUsd(hedgeCost);
     let hedgedMaxLossText = 'Enter hedge option premium';
     if (hedgePremium !== null && Number.isFinite(hedgePremium) && hedgePremium >= 0 &&
         Number.isFinite(hedgeContractValue) && hedgeContractValue > 0 &&
@@ -706,16 +699,15 @@ async function calculateHedge() {
         hedgedMaxLossText = formatUsd(Math.max(0, -Math.min(atZero, atStrike) * lots));
       }
     }
-    payoffMarkup = `<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>${formatUsd(fullPremiumProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Profit at 55% decay target</span><strong>${formatUsd(targetProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Conditional max loss after both hedges fill</span><strong>${escapeHtml(hedgedMaxLossText)}</strong></div><div class="calc-payoff-box"><span class="label">Hedge option cost if futures fills</span><strong>${escapeHtml(hedgeCostText)}</strong></div></div>`;
+    payoffMarkup = `<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Maximum loss after both strategy hedges fill</span><strong>${escapeHtml(hedgedMaxLossText)}</strong></div></div>`;
   } else if (premiumRaw !== '' && !Number.isFinite(contractValue)) {
-    payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Payoff estimate</span><strong>Contract value unavailable</strong></div></div>';
+    payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Maximum loss after both strategy hedges fill</span><strong>Contract value unavailable</strong></div></div>';
   }
   result.innerHTML = `<div class="calc-result-grid">
     <div><span class="label">Option entry</span><br><strong>SELL ${option.toUpperCase()} · ${escapeHtml(asset)} ${fmt(strike)} · nearest expiry ${escapeHtml(saleExpiry)} · ${lots} lot(s)</strong></div>
     <div><span class="label">Futures hedge</span><br><strong>${futureSide} · stop trigger $${fmt(trigger)} · limit $${fmt(limit)}</strong></div>
     <div><span class="label">Option hedge after confirmed futures fill</span><br><strong>${hedgeType} · ${escapeHtml(asset)} ${fmt(strike)} · next expiry ${escapeHtml(hedgeExpiry)} · match filled futures lots</strong></div>
-    <div><span class="label">Premium target</span><br><strong>${escapeHtml(targetLine)}</strong></div>
-  </div>${payoffMarkup}<p class="note">Conditional max loss assumes the futures stop-limit fills at its limit, the same-strike next-expiry option hedge fills at the premium entered above, and both hedge legs are closed at sale expiry. The 55% decay target exits the sold option only if the futures stop has not filled. Fees, slippage, gaps, and an unfilled stop are not included in this conditional estimate.</p>`;
+  </div>${payoffMarkup}<p class="note">This is the maximum loss after the futures stop-limit and the same-strike, next-expiry option hedge both fill, using the entered sale and hedge premiums and Delta contract sizes. It assumes the futures and option hedge are closed at the sale expiry. The 55% decay target applies only before the futures hedge fills. A gap or unfilled stop-limit can create additional loss; fees and slippage are not included.</p>`;
 }
 $('calcAsset').addEventListener('change', () => { loadCalculatorExpiryData($('calcAsset').value).catch(() => {}); });
 loadCalculatorExpiryData($('calcAsset').value).catch(() => {});
