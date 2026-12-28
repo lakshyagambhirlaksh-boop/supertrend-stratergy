@@ -47,7 +47,7 @@ with left:
         timeframe = st.selectbox("EMA trend timeframe", ["10m", "15m", "1h", "4h"], index=2)
         segments = st.multiselect("Trading segments", ["BTC", "ETH"], default=["BTC", "ETH"])
         lots = st.number_input("Lots for each selected segment", min_value=1, max_value=10000, value=1, step=1)
-        st.info("Bullish EMA 9/21 sells an OTM put; bearish sells an OTM call. Uses nearest expiry, at least 1% OTM, ETH premium > $3 / BTC > $100. Ten seconds after the option sale fills, it places a GTC futures stop-limit (ETH trigger/limit gap $1; BTC gap $10). If 80% premium decay hits first, it cancels the stop and buys back the option. If the futures stop-limit fills, it buys the same-strike opposite option at market. Hedged positions are held to expiry; futures are closed at 5:30 PM IST.")
+        st.info("Bullish EMA 9/21 sells an OTM put; bearish sells an OTM call. Uses nearest expiry, at least 1% OTM, ETH premium > $3 / BTC > $100. Ten seconds after the option sale fills, it places a GTC futures stop-limit (ETH trigger/limit gap $1; BTC gap $10). If 55% premium decay hits first, it cancels the stop and buys back the option. If the futures stop-limit fills, it buys the same-strike opposite option at market. Hedged positions are held to expiry; futures are closed at 5:30 PM IST.")
         if not live:
             st.warning("Live trading is disabled in the environment. No orders can be placed.")
         if not key_ready:
@@ -94,7 +94,7 @@ with right:
                 stop_order = trade.get("hedge_stop_order") or {}
                 st.markdown(f"**{asset} · SHORT {'PUT' if trade.get('direction') == 'bullish' else 'CALL'} · {trade.get('lots', 0)} lots**")
                 st.write(f"Option `{option.get('symbol', '—')}` · strike `{option.get('strike', '—')}` · entry premium `{trade.get('entry_premium', '—')}`")
-                st.write(f"80% decay target `{float(trade.get('entry_premium', 0)) * 0.2:.2f}` · futures stop `{trade.get('hedge_stop_price', 'waiting')} trigger / {trade.get('hedge_limit_price', 'waiting')} limit` · hedge `{ 'OPEN' if trade.get('hedge_open') else 'not filled' }` · expiry `{option.get('expiry', '—')}`")
+                st.write(f"55% decay target `{float(trade.get('entry_premium', 0)) * 0.45:.2f}` · futures stop `{trade.get('hedge_stop_price', 'waiting')} trigger / {trade.get('hedge_limit_price', 'waiting')} limit` · hedge `{ 'OPEN' if trade.get('hedge_open') else 'not filled' }` · expiry `{option.get('expiry', '—')}`")
         else:
             st.caption("No saved open strategy trades.")
 

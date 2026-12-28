@@ -148,7 +148,7 @@ PAGE = r'''<!doctype html>
     .calc-grid input,.calc-grid select { display:block; width:100%; margin-top:5px; }
     .calc-result { margin-top:14px; padding:13px; border:1px solid var(--line); border-radius:10px; background:#fffdf5; }
     .calc-result-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px 16px; }
-    .calc-payoff { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:12px; }
+    .calc-payoff { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:10px; margin-top:12px; }
     .calc-payoff-box { padding:11px 12px; border:1px solid var(--line); border-radius:9px; background:#fff; }
     .calc-payoff-box strong { display:block; font-size:18px; margin-top:3px; }
     .calc-result strong { overflow-wrap:anywhere; }
@@ -219,7 +219,8 @@ PAGE = r'''<!doctype html>
         <label for="calcOption">Option to sell<select id="calcOption"><option value="call">Call</option><option value="put">Put</option></select></label>
         <label for="calcStrike">Strike (USD)<input id="calcStrike" type="number" min="0" step="any" placeholder="Example: 1700"></label>
         <label for="calcLots">Lots<input id="calcLots" type="number" min="1" step="1" value="1"></label>
-        <label for="calcPremium">Sale premium (USD; needed for payoff)<input id="calcPremium" type="number" min="0" step="any" placeholder="Example: 10"></label>
+        <label for="calcPremium">Sale premium (USD; needed for payoff)<input id="calcPremium" type="number" min="0" step="any" placeholder="Example: 94"></label>
+        <label for="calcBuybackPremium">Expected buyback premium (USD)<input id="calcBuybackPremium" type="number" min="0" step="any" placeholder="Example: 14 or 15"></label>
       </div>
       <button type="button" onclick="calculateHedge()" style="margin-top:12px">Calculate hedge</button>
       <div id="calcResult" class="calc-result" aria-live="polite"><span class="note">Enter a strike and sale premium, then calculate.</span></div>
@@ -540,7 +541,7 @@ async function startBot() {
   if (!Number.isInteger(lots) || lots < 1 || lots > 10000) { alert('Lots must be a whole number from 1 to 10000.'); return; }
   const sizes = {lots_per_segment:lots};
   const sizeText = `${lots} lots per selected segment`;
-  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? Starting or saving a sale expiry/strike requests an immediate entry for each selected asset with no live open trade; an asset with a live trade waits until its next 5:31 PM IST expiry cycle. Size: ${sizeText}. Automatic sells a put when bullish and a call when bearish; a saved manual call or put overrides the EMA and uses its exact strike. It sells on the selected sale expiry and uses the following available expiry automatically for the same-strike opposite-option hedge. Ten seconds after the option sale fills, it places a GTC futures stop-limit with the hedge level 7 ETH points or 50 BTC points from strike, and a trigger-to-limit gap of $1 for ETH or $10 for BTC. If the 80% decay target hits before the futures hedge fills, it cancels the stop and buys back the option. At 5:30 PM IST on the sale expiry, it leaves the expiring short option for Delta settlement and market-closes any futures and hedge. Market orders can incur taker fees and slippage.`)) return;
+  if (!confirm(`Start LIVE trading on ${symbols.join(' + ')} using completed ${timeframe} EMA 9/21 candles? Starting or saving a sale expiry/strike requests an immediate entry for each selected asset with no live open trade; an asset with a live trade waits until its next 5:31 PM IST expiry cycle. Size: ${sizeText}. Automatic sells a put when bullish and a call when bearish; a saved manual call or put overrides the EMA and uses its exact strike. It sells on the selected sale expiry and uses the following available expiry automatically for the same-strike opposite-option hedge. Ten seconds after the option sale fills, it places a GTC futures stop-limit with the hedge level 7 ETH points or 50 BTC points from strike, and a trigger-to-limit gap of $1 for ETH or $10 for BTC. If the 55% decay target hits before the futures hedge fills, it cancels the stop and buys back the option. At 5:30 PM IST on the sale expiry, it leaves the expiring short option for Delta settlement and market-closes any futures and hedge. Market orders can incur taker fees and slippage.`)) return;
   $('status').textContent = 'RUNNING Â· STARTING';
   $('status').className = 'state on';
   $('live').textContent = 'Starting the strategy and connecting to Deltaâ€¦';
@@ -638,37 +639,41 @@ async function calculateHedge() {
     result.innerHTML = '<span class="error">The entered strike is too low for these strategy stop offsets.</span>';
     return;
   }
-  let targetLine = 'Enter the sale premium to calculate the 80% decay buyback price.';
+  let targetLine = 'Enter the sale premium to calculate the 55% decay buyback price.';
   if (premiumRaw !== '') {
     const premium = Number(premiumRaw);
     if (!Number.isFinite(premium) || premium <= 0) {
       result.innerHTML = '<span class="error">Premium must be greater than zero, or left blank.</span>';
       return;
     }
-    targetLine = `80% decay buyback price: $${(premium * 0.2).toFixed(2)} per option`;
+    targetLine = `55% decay buyback price: $${(premium * 0.45).toFixed(2)} per option`;
   }
   const fmt = value => Number.isInteger(value) ? value.toFixed(0) : value.toFixed(2);
   const contractValues = expiryData.contract_values?.[option] || {};
   const contractValueEntry = Object.entries(contractValues).find(([key]) => Math.abs(Number(key) - strike) < 1e-9);
   const contractValue = contractValueEntry ? Number(contractValueEntry[1]) : NaN;
-  let payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Profit at 80% decay target</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Maximum loss before hedge fills</span><strong>Enter sale premium</strong></div></div>';
+  let payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Profit at 55% decay target</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Maximum loss before hedge fills</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Gross P&amp;L at buyback price</span><strong>Enter both premiums</strong></div></div>';
   if (premiumRaw !== '' && Number.isFinite(contractValue) && contractValue > 0) {
     const premium = Number(premiumRaw);
     const scale = lots * contractValue;
     const fullPremiumProfit = premium * scale;
-    const targetProfit = premium * 0.8 * scale;
+    const targetProfit = premium * 0.55 * scale;
     const maxLoss = option === 'call' ? null : Math.max(0, strike - premium) * scale;
+    const buybackRaw = $('calcBuybackPremium').value;
+    const buyback = buybackRaw === '' ? null : Number(buybackRaw);
+    const grossPnl = buyback === null || !Number.isFinite(buyback) || buyback < 0 ? null : (premium - buyback) * scale;
     const formatUsd = value => `$${value.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})}`;
-    payoffMarkup = `<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>${formatUsd(fullPremiumProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Profit at 80% decay target</span><strong>${formatUsd(targetProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Maximum loss before hedge fills</span><strong>${maxLoss === null ? 'Unlimited' : formatUsd(maxLoss)}</strong></div></div>`;
+    const grossPnlText = grossPnl === null ? 'Enter buyback premium' : `${grossPnl >= 0 ? '+' : '−'}${formatUsd(Math.abs(grossPnl))} gross · ${(premium - buyback).toFixed(2)} premium points per option`;
+    payoffMarkup = `<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>${formatUsd(fullPremiumProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Profit at 55% decay target</span><strong>${formatUsd(targetProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Maximum loss before hedge fills</span><strong>${maxLoss === null ? 'Unlimited' : formatUsd(maxLoss)}</strong></div><div class="calc-payoff-box"><span class="label">Gross P&amp;L at buyback price</span><strong>${escapeHtml(grossPnlText)}</strong></div></div>`;
   } else if (premiumRaw !== '' && !Number.isFinite(contractValue)) {
-    payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit</span><strong>Contract value unavailable</strong></div><div class="calc-payoff-box"><span class="label">80% target profit</span><strong>Could not calculate</strong></div><div class="calc-payoff-box"><span class="label">Maximum loss</span><strong>Could not calculate</strong></div></div>';
+    payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Payoff estimate</span><strong>Contract value unavailable</strong></div></div>';
   }
   result.innerHTML = `<div class="calc-result-grid">
     <div><span class="label">Option entry</span><br><strong>SELL ${option.toUpperCase()} · ${escapeHtml(asset)} ${fmt(strike)} · nearest expiry ${escapeHtml(saleExpiry)} · ${lots} lot(s)</strong></div>
     <div><span class="label">Futures hedge</span><br><strong>${futureSide} · stop trigger $${fmt(trigger)} · limit $${fmt(limit)}</strong></div>
     <div><span class="label">Option hedge after confirmed futures fill</span><br><strong>${hedgeType} · ${escapeHtml(asset)} ${fmt(strike)} · next expiry ${escapeHtml(hedgeExpiry)} · match filled futures lots</strong></div>
     <div><span class="label">Premium target</span><br><strong>${escapeHtml(targetLine)}</strong></div>
-  </div>${payoffMarkup}<p class="note">Payoff figures are for the sold option only, before the futures and opposite-option hedge fill. A short call has theoretically unlimited loss before a hedge is confirmed; the calculator does not count a pending stop as a filled hedge. The live bot buys the option hedge only after Delta confirms a futures fill. If the 80% decay target is reached first, it cancels the unfilled futures stop and buys back the sold option.</p>`;
+  </div>${payoffMarkup}<p class="note">Premium P&amp;L is (sale premium − buyback premium) × Delta contract value × lots, before fees and slippage. Payoff figures are for the sold option before the futures and opposite-option hedge fill. A short call has theoretically unlimited loss before a hedge is confirmed; the calculator does not count a pending stop as a filled hedge. If the 55% decay target is reached first, the live bot cancels the unfilled futures stop and buys back the sold option.</p>`;
 }
 refresh(); loadSavedStrikeSelections(); setInterval(refresh, 2000);
 </script>
@@ -850,8 +855,8 @@ def infer_trade_reason(symbol: str, event_epoch: float,
         if not message.lower().startswith(instrument + " "):
             continue
         lower_message = message.lower()
-        if "80% premium decay" in lower_message:
-            reason = "80% option premium decay target"
+        if "55% premium decay" in lower_message:
+            reason = "55% option premium decay target"
         elif "ema 9/21" in lower_message:
             reason = "EMA 9/21 option entry"
         elif "hedge trigger" in lower_message:
@@ -1045,7 +1050,7 @@ def get_recent_trade_activity() -> tuple[list[dict[str, Any]], str | None]:
             elif client_id.startswith("optbot-entry-"):
                 order_reasons[order_id] = "EMA 9/21 option entry"
             elif client_id.startswith("optbot-target-"):
-                order_reasons[order_id] = "80% option premium decay target"
+                order_reasons[order_id] = "55% option premium decay target"
             elif client_id.startswith("optbot-hedge-option-"):
                 order_reasons[order_id] = "Futures hedge protection"
             elif client_id.startswith("optbot-"):
@@ -1431,7 +1436,7 @@ def build_status_snapshot() -> dict[str, Any]:
                 "direction": trade.get("direction", ""),
                 "entry_price": trade.get("entry_premium"),
                 "mark_price": trade.get("last_premium"),
-                "risk_reward_target": float(trade.get("entry_premium", 0)) * 0.2,
+                "risk_reward_target": float(trade.get("entry_premium", 0)) * 0.45,
                 "phase": trade.get("phase", ""), "strike": option.get("strike"),
                 "hedge_option_type": trade.get("hedge_option_type"),
                 "confirmed_open": None,

@@ -817,9 +817,9 @@ def run_asset(asset: str, timeframe: str, state: dict[str, Any]) -> None:
                 save_state(state)
                 return
 
-        # The 80% decay target applies only while no futures hedge has filled.
+        # The 55% decay target applies only while no futures hedge has filled.
         last = ticks.get(trade["option"]["symbol"], {}).get("close")
-        if last not in (None, "", 0, "0") and float(last) <= float(trade["entry_premium"]) * 0.2:
+        if last not in (None, "", 0, "0") and float(last) <= float(trade["entry_premium"]) * 0.45:
             if trade.get("hedge_stop_order") and not trade.get("hedge_stop_cancelled"):
                 try:
                     cancel(trade["hedge_stop_order"])
