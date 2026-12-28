@@ -31,6 +31,7 @@ from options_ema_bot import (  # noqa: E402
     current_price,
     expiry_value,
     get_products_and_tickers,
+    request_api,
     signed_request,
 )
 
@@ -83,6 +84,9 @@ status_snapshot: dict[str, Any] | None = None
 trade_activity_lock = threading.Lock()
 trade_activity_cache: dict[str, Any] = {"checked_at": 0.0, "rows": [], "error": None}
 TRADE_ACTIVITY_CACHE_SECONDS = 10
+CALCULATOR_EXPIRY_CACHE_SECONDS = 30
+calculator_expiry_lock = threading.Lock()
+calculator_expiry_cache: dict[str, dict[str, Any]] = {}
 TRADE_TIMEZONE = timezone(timedelta(hours=5, minutes=30))
 inr_balance_lock = threading.Lock()
 inr_balance_cache: dict[str, Any] = {"checked_at": 0.0, "value": None, "error": None}
@@ -234,8 +238,24 @@ let lotSizeDirty = false;
 let submittingLotSize = false;
 let segmentSelectionDirty = false;
 let submittingSegments = false;
+const calculatorExpiryData = {};
+const calculatorExpiryPromises = {};
 const strikeChoicesLoaded = {BTC:false, ETH:false};
 const strikeLoadPromises = {BTC:null, ETH:null};
+async function loadCalculatorExpiryData(asset) {
+  const cached = calculatorExpiryData[asset];
+  if (cached && Date.now() - cached.loadedAt < 30000) return cached.data;
+  if (calculatorExpiryPromises[asset]) return calculatorExpiryPromises[asset];
+  calculatorExpiryPromises[asset] = (async () => {
+    const response = await fetch(`/api/calculator-expiries?asset=${encodeURIComponent(asset)}`, {cache:'no-store'});
+    const data = await response.json();
+    if (!response.ok) throw new Error(data.error || 'Could not load expiry information from Delta.');
+    calculatorExpiryData[asset] = {data, loadedAt:Date.now()};
+    return data;
+  })();
+  try { return await calculatorExpiryPromises[asset]; }
+  finally { calculatorExpiryPromises[asset] = null; }
+}
 async function refresh() {
   if (refreshing) return;
   refreshing = true;
@@ -617,11 +637,9 @@ async function calculateHedge() {
     return;
   }
   result.innerHTML = '<span class="note">Loading nearest available expiry pair from Delta…</span>';
-  let saleExpiry, hedgeExpiry;
+  let saleExpiry, hedgeExpiry, expiryData;
   try {
-    const response = await fetch(`/api/otm-strikes?asset=${encodeURIComponent(asset)}&sale_expiry=AUTO`, {cache:'no-store'});
-    const expiryData = await response.json();
-    if (!response.ok) throw new Error(expiryData.error || 'Could not load the nearest expiry pair from Delta.');
+    expiryData = await loadCalculatorExpiryData(asset);
     saleExpiry = expiryData.sale_expiry;
     hedgeExpiry = expiryData.hedge_expiry;
     if (!saleExpiry || !hedgeExpiry) throw new Error('Delta did not return both the nearest sale expiry and the following hedge expiry.');
@@ -675,6 +693,8 @@ async function calculateHedge() {
     <div><span class="label">Premium target</span><br><strong>${escapeHtml(targetLine)}</strong></div>
   </div>${payoffMarkup}<p class="note">Premium P&amp;L is (sale premium − buyback premium) × Delta contract value × lots, before fees and slippage. Payoff figures are for the sold option before the futures and opposite-option hedge fill. A short call has theoretically unlimited loss before a hedge is confirmed; the calculator does not count a pending stop as a filled hedge. If the 55% decay target is reached first, the live bot cancels the unfilled futures stop and buys back the sold option.</p>`;
 }
+$('calcAsset').addEventListener('change', () => { loadCalculatorExpiryData($('calcAsset').value).catch(() => {}); });
+loadCalculatorExpiryData($('calcAsset').value).catch(() => {});
 refresh(); loadSavedStrikeSelections(); setInterval(refresh, 2000);
 </script>
 </body></html>'''
@@ -1303,6 +1323,68 @@ def live_otm_strikes(asset: str, selected_sale_expiry: str | None = None,
     }
 
 
+def calculator_expiry_details(asset: str) -> dict[str, Any]:
+    """Return nearest calculator expiries and contract values without paging tickers."""
+    now_mono = time.monotonic()
+    with calculator_expiry_lock:
+        cached = calculator_expiry_cache.get(asset)
+        if cached and now_mono - float(cached.get("checked_at", 0)) < CALCULATOR_EXPIRY_CACHE_SECONDS:
+            return cached["value"]
+
+    products: list[dict[str, Any]] = []
+    cursor = None
+    for _ in range(10):
+        params: dict[str, Any] = {
+            "contract_types": "call_options,put_options", "states": "live",
+            "underlying_asset_symbols": asset, "page_size": 100,
+        }
+        if cursor:
+            params["after"] = cursor
+        data = request_api("GET", "/v2/products", params)
+        batch = data.get("result") or []
+        products.extend(
+            product for product in batch
+            if str(product.get("underlying_asset_symbol") or
+                   (product.get("underlying_asset") or {}).get("symbol", "")).upper() == asset
+        )
+        cursor = (data.get("meta") or {}).get("after")
+        if not cursor or not batch:
+            break
+
+    now = datetime.now().astimezone()
+    expiring = [(expiry_value(product), product) for product in products]
+    expiring = [(expiry, product) for expiry, product in expiring if expiry and expiry > now]
+    all_expiries = sorted({expiry.date() for expiry, _ in expiring})
+    sale_dates = all_expiries[:-1]
+    if not sale_dates:
+        raise RuntimeError(f"Delta returned no sale expiry with a following hedge expiry for {asset}.")
+    sale_date = sale_dates[0]
+    hedge_date = min(expiry.date() for expiry, _ in expiring if expiry.date() > sale_date)
+    contract_values: dict[str, dict[str, str]] = {"call": {}, "put": {}}
+    for expiry, product in expiring:
+        if expiry.date() != sale_date:
+            continue
+        kind = product.get("contract_type")
+        if kind not in ("call_options", "put_options"):
+            continue
+        contract_value = product.get("contract_value")
+        if contract_value in (None, ""):
+            continue
+        try:
+            strike_key = format(float(product.get("strike_price")), "g")
+        except (TypeError, ValueError):
+            continue
+        contract_values["call" if kind == "call_options" else "put"][strike_key] = str(contract_value)
+    value = {
+        "sale_expiry": sale_date.isoformat(),
+        "hedge_expiry": hedge_date.isoformat(),
+        "contract_values": contract_values,
+    }
+    with calculator_expiry_lock:
+        calculator_expiry_cache[asset] = {"checked_at": time.monotonic(), "value": value}
+    return value
+
+
 def get_public_ip() -> tuple[str | None, str | None]:
     """Return the server's current public egress IP, caching the lookup for a minute."""
     with ip_lock:
@@ -1672,6 +1754,19 @@ def get_otm_strikes():
         log.warning("Could not load %s OTM strikes: %s", asset, exc)
         return jsonify(error=f"Could not load live {asset} OTM strikes: {exc}"), 502
     return jsonify(ok=True, asset=asset, selection=read_strike_selections().get(asset, {}), **chain)
+
+
+@app.get("/api/calculator-expiries")
+def get_calculator_expiries():
+    asset = str(request.args.get("asset", "")).upper()
+    if asset not in ("BTC", "ETH"):
+        return jsonify(error="Choose BTC or ETH."), 400
+    try:
+        details = calculator_expiry_details(asset)
+    except Exception as exc:
+        log.warning("Could not load calculator expiry details for %s: %s", asset, exc)
+        return jsonify(error=f"Could not load expiry details from Delta: {exc}"), 502
+    return jsonify(ok=True, asset=asset, **details)
 
 
 @app.post("/api/sale-expiry")
