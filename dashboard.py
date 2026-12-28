@@ -148,7 +148,11 @@ PAGE = r'''<!doctype html>
     .calc-grid input,.calc-grid select { display:block; width:100%; margin-top:5px; }
     .calc-result { margin-top:14px; padding:13px; border:1px solid var(--line); border-radius:10px; background:#fffdf5; }
     .calc-result-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px 16px; }
+    .calc-payoff { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:10px; margin-top:12px; }
+    .calc-payoff-box { padding:11px 12px; border:1px solid var(--line); border-radius:9px; background:#fff; }
+    .calc-payoff-box strong { display:block; font-size:18px; margin-top:3px; }
     .calc-result strong { overflow-wrap:anywhere; }
+    @media(max-width:760px) { .calc-payoff { grid-template-columns:1fr; } }
     @media(max-width:650px) { .calc-grid,.calc-result-grid { grid-template-columns:1fr; } }
     @media(max-width:760px) { .strike-selection-row { grid-template-columns:45px repeat(2,minmax(0,1fr)); } .strike-selection-row button { grid-column:2/-1; } }
     @media(max-width:650px) { .grid { grid-template-columns:1fr; } .wide,.connection-card { grid-column:auto; } .connection-grid { grid-template-columns:1fr; } .trade-summary-grid { grid-template-columns:1fr; } .trade-right { grid-template-columns:repeat(2,minmax(0,1fr)); } .topbar { align-items:flex-start; flex-direction:column; } .api-badge { text-align:left; } }
@@ -215,10 +219,10 @@ PAGE = r'''<!doctype html>
         <label for="calcOption">Option to sell<select id="calcOption"><option value="call">Call</option><option value="put">Put</option></select></label>
         <label for="calcStrike">Strike (USD)<input id="calcStrike" type="number" min="0" step="any" placeholder="Example: 1700"></label>
         <label for="calcLots">Lots<input id="calcLots" type="number" min="1" step="1" value="1"></label>
-        <label for="calcPremium">Premium received per option (USD)<input id="calcPremium" type="number" min="0" step="any" placeholder="Optional"></label>
+        <label for="calcPremium">Sale premium (USD; needed for payoff)<input id="calcPremium" type="number" min="0" step="any" placeholder="Example: 10"></label>
       </div>
       <button type="button" onclick="calculateHedge()" style="margin-top:12px">Calculate hedge</button>
-      <div id="calcResult" class="calc-result" aria-live="polite"><span class="note">Enter a strike and expiries, then calculate.</span></div>
+      <div id="calcResult" class="calc-result" aria-live="polite"><span class="note">Enter a strike and sale premium, then calculate.</span></div>
     </section>
   </div>
 </main>
@@ -644,12 +648,27 @@ async function calculateHedge() {
     targetLine = `80% decay buyback price: $${(premium * 0.2).toFixed(2)} per option`;
   }
   const fmt = value => Number.isInteger(value) ? value.toFixed(0) : value.toFixed(2);
+  const contractValues = expiryData.contract_values?.[option] || {};
+  const contractValueEntry = Object.entries(contractValues).find(([key]) => Math.abs(Number(key) - strike) < 1e-9);
+  const contractValue = contractValueEntry ? Number(contractValueEntry[1]) : NaN;
+  let payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Profit at 80% decay target</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Maximum loss before hedge fills</span><strong>Enter sale premium</strong></div></div>';
+  if (premiumRaw !== '' && Number.isFinite(contractValue) && contractValue > 0) {
+    const premium = Number(premiumRaw);
+    const scale = lots * contractValue;
+    const fullPremiumProfit = premium * scale;
+    const targetProfit = premium * 0.8 * scale;
+    const maxLoss = option === 'call' ? null : Math.max(0, strike - premium) * scale;
+    const formatUsd = value => `$${value.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})}`;
+    payoffMarkup = `<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>${formatUsd(fullPremiumProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Profit at 80% decay target</span><strong>${formatUsd(targetProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Maximum loss before hedge fills</span><strong>${maxLoss === null ? 'Unlimited' : formatUsd(maxLoss)}</strong></div></div>`;
+  } else if (premiumRaw !== '' && !Number.isFinite(contractValue)) {
+    payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit</span><strong>Contract value unavailable</strong></div><div class="calc-payoff-box"><span class="label">80% target profit</span><strong>Could not calculate</strong></div><div class="calc-payoff-box"><span class="label">Maximum loss</span><strong>Could not calculate</strong></div></div>';
+  }
   result.innerHTML = `<div class="calc-result-grid">
     <div><span class="label">Option entry</span><br><strong>SELL ${option.toUpperCase()} · ${escapeHtml(asset)} ${fmt(strike)} · nearest expiry ${escapeHtml(saleExpiry)} · ${lots} lot(s)</strong></div>
     <div><span class="label">Futures hedge</span><br><strong>${futureSide} · stop trigger $${fmt(trigger)} · limit $${fmt(limit)}</strong></div>
     <div><span class="label">Option hedge after confirmed futures fill</span><br><strong>${hedgeType} · ${escapeHtml(asset)} ${fmt(strike)} · next expiry ${escapeHtml(hedgeExpiry)} · match filled futures lots</strong></div>
     <div><span class="label">Premium target</span><br><strong>${escapeHtml(targetLine)}</strong></div>
-  </div><p class="note">The live bot only buys the option hedge after Delta confirms a futures fill. If the 80% decay target is reached first, it cancels the unfilled futures stop and buys back the sold option. Futures trigger/limit offsets follow the selected asset's saved strategy rules.</p>`;
+  </div>${payoffMarkup}<p class="note">Payoff figures are for the sold option only, before the futures and opposite-option hedge fill. A short call has theoretically unlimited loss before a hedge is confirmed; the calculator does not count a pending stop as a filled hedge. The live bot buys the option hedge only after Delta confirms a futures fill. If the 80% decay target is reached first, it cancels the unfilled futures stop and buys back the sold option.</p>`;
 }
 refresh(); loadSavedStrikeSelections(); setInterval(refresh, 2000);
 </script>
@@ -1256,11 +1275,24 @@ def live_otm_strikes(asset: str, selected_sale_expiry: str | None = None,
             calls.add(strike)
     if not puts and not calls:
         raise RuntimeError(f"Delta returned no OTM strikes shared by the selected sale expiry and its following expiry for {asset}.")
+    contract_values: dict[str, dict[str, str]] = {"call": {}, "put": {}}
+    for expiry, product in expiring:
+        if expiry.date() != sale_date or product.get("contract_type") not in ("call_options", "put_options"):
+            continue
+        try:
+            strike_key = format(float(product.get("strike_price")), "g")
+        except (TypeError, ValueError):
+            continue
+        contract_value = product.get("contract_value")
+        if contract_value not in (None, ""):
+            kind_key = "call" if product.get("contract_type") == "call_options" else "put"
+            contract_values[kind_key][strike_key] = str(contract_value)
     return {
         "spot": spot,
         "sale_expiries": sale_expiries,
         "sale_expiry": sale_date.isoformat(),
         "hedge_expiry": hedge_date.isoformat(),
+        "contract_values": contract_values,
         "puts": sorted(puts),
         "calls": sorted(calls),
     }
