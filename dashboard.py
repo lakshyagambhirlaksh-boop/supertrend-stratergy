@@ -670,24 +670,43 @@ async function calculateHedge() {
   const contractValues = expiryData.contract_values?.[option] || {};
   const contractValueEntry = Object.entries(contractValues).find(([key]) => Math.abs(Number(key) - strike) < 1e-9);
   const contractValue = contractValueEntry ? Number(contractValueEntry[1]) : NaN;
-  let payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Profit at 55% decay target</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Maximum loss before hedge fills</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Hedge option cost if futures fills</span><strong>Enter hedge premium</strong></div></div>';
+  let payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Profit at 55% decay target</span><strong>Enter sale premium</strong></div><div class="calc-payoff-box"><span class="label">Conditional max loss after both hedges fill</span><strong>Enter both premiums</strong></div><div class="calc-payoff-box"><span class="label">Hedge option cost if futures fills</span><strong>Enter hedge premium</strong></div></div>';
   if (premiumRaw !== '' && Number.isFinite(contractValue) && contractValue > 0) {
     const premium = Number(premiumRaw);
     const scale = lots * contractValue;
     const fullPremiumProfit = premium * scale;
     const targetProfit = premium * 0.55 * scale;
-    const maxLoss = option === 'call' ? null : Math.max(0, strike - premium) * scale;
     const hedgeKind = option === 'call' ? 'put' : 'call';
     const hedgeValues = expiryData.hedge_contract_values?.[hedgeKind] || {};
     const hedgeValueEntry = Object.entries(hedgeValues).find(([key]) => Math.abs(Number(key) - strike) < 1e-9);
     const hedgeContractValue = hedgeValueEntry ? Number(hedgeValueEntry[1]) : NaN;
+    const futureContractValue = Number(expiryData.future_contract_value);
     const hedgePremiumRaw = $('calcHedgePremium').value;
     const hedgePremium = hedgePremiumRaw === '' ? null : Number(hedgePremiumRaw);
     const hedgeCost = hedgePremium === null || !Number.isFinite(hedgePremium) || hedgePremium < 0 || !Number.isFinite(hedgeContractValue)
       ? null : hedgePremium * lots * hedgeContractValue;
     const formatUsd = value => `$${value.toLocaleString(undefined, {minimumFractionDigits:2, maximumFractionDigits:2})}`;
     const hedgeCostText = hedgeCost === null ? 'Enter hedge premium' : formatUsd(hedgeCost);
-    payoffMarkup = `<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>${formatUsd(fullPremiumProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Profit at 55% decay target</span><strong>${formatUsd(targetProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Maximum loss before hedge fills</span><strong>${maxLoss === null ? 'Unlimited' : formatUsd(maxLoss)}</strong></div><div class="calc-payoff-box"><span class="label">Hedge option cost if futures fills</span><strong>${escapeHtml(hedgeCostText)}</strong></div></div>`;
+    let hedgedMaxLossText = 'Enter hedge option premium';
+    if (hedgePremium !== null && Number.isFinite(hedgePremium) && hedgePremium >= 0 &&
+        Number.isFinite(hedgeContractValue) && hedgeContractValue > 0 &&
+        Number.isFinite(futureContractValue) && futureContractValue > 0) {
+      const futureEntry = limit;
+      const dangerNotionalMismatch = option === 'call'
+        ? futureContractValue < contractValue - 1e-9
+        : hedgeContractValue < futureContractValue - 1e-9;
+      if (dangerNotionalMismatch) {
+        hedgedMaxLossText = 'Not capped: hedge contract size is smaller';
+      } else {
+        const atZero = option === 'call'
+          ? premium * contractValue - hedgePremium * hedgeContractValue - futureEntry * futureContractValue + strike * hedgeContractValue
+          : premium * contractValue - hedgePremium * hedgeContractValue - strike * contractValue + futureEntry * futureContractValue;
+        const atStrike = premium * contractValue - hedgePremium * hedgeContractValue +
+          (option === 'call' ? strike - futureEntry : futureEntry - strike) * futureContractValue;
+        hedgedMaxLossText = formatUsd(Math.max(0, -Math.min(atZero, atStrike) * lots));
+      }
+    }
+    payoffMarkup = `<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Max profit if option expires worthless</span><strong>${formatUsd(fullPremiumProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Profit at 55% decay target</span><strong>${formatUsd(targetProfit)}</strong></div><div class="calc-payoff-box"><span class="label">Conditional max loss after both hedges fill</span><strong>${escapeHtml(hedgedMaxLossText)}</strong></div><div class="calc-payoff-box"><span class="label">Hedge option cost if futures fills</span><strong>${escapeHtml(hedgeCostText)}</strong></div></div>`;
   } else if (premiumRaw !== '' && !Number.isFinite(contractValue)) {
     payoffMarkup = '<div class="calc-payoff"><div class="calc-payoff-box"><span class="label">Payoff estimate</span><strong>Contract value unavailable</strong></div></div>';
   }
@@ -696,7 +715,7 @@ async function calculateHedge() {
     <div><span class="label">Futures hedge</span><br><strong>${futureSide} · stop trigger $${fmt(trigger)} · limit $${fmt(limit)}</strong></div>
     <div><span class="label">Option hedge after confirmed futures fill</span><br><strong>${hedgeType} · ${escapeHtml(asset)} ${fmt(strike)} · next expiry ${escapeHtml(hedgeExpiry)} · match filled futures lots</strong></div>
     <div><span class="label">Premium target</span><br><strong>${escapeHtml(targetLine)}</strong></div>
-  </div>${payoffMarkup}<p class="note">The 55% target is automatic: if the sold option premium falls to 45% of its sale price before the futures hedge fills, the bot closes the sold option and cancels the pending futures stop. The hedge option cost is shown separately and only applies after Delta confirms the futures fill. Figures exclude fees and slippage.</p>`;
+  </div>${payoffMarkup}<p class="note">Conditional max loss assumes the futures stop-limit fills at its limit, the same-strike next-expiry option hedge fills at the premium entered above, and both hedge legs are closed at sale expiry. The 55% decay target exits the sold option only if the futures stop has not filled. Fees, slippage, gaps, and an unfilled stop are not included in this conditional estimate.</p>`;
 }
 $('calcAsset').addEventListener('change', () => { loadCalculatorExpiryData($('calcAsset').value).catch(() => {}); });
 loadCalculatorExpiryData($('calcAsset').value).catch(() => {});
@@ -1382,11 +1401,14 @@ def calculator_expiry_details(asset: str) -> dict[str, Any]:
             continue
         target_values = contract_values if expiry.date() == sale_date else hedge_contract_values
         target_values["call" if kind == "call_options" else "put"][strike_key] = str(contract_value)
+    future_product = request_api("GET", f"/v2/products/{asset}USD").get("result") or {}
+    future_contract_value = future_product.get("contract_value")
     value = {
         "sale_expiry": sale_date.isoformat(),
         "hedge_expiry": hedge_date.isoformat(),
         "contract_values": contract_values,
         "hedge_contract_values": hedge_contract_values,
+        "future_contract_value": str(future_contract_value) if future_contract_value not in (None, "") else None,
     }
     with calculator_expiry_lock:
         calculator_expiry_cache[asset] = {"checked_at": time.monotonic(), "value": value}
