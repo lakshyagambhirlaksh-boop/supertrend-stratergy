@@ -143,6 +143,13 @@ PAGE = r'''<!doctype html>
     .activity-table th,.activity-table td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--line); white-space:nowrap; }
     .activity-table th { color:var(--muted); font-weight:650; }
     .activity-entry { color:#087a53; font-weight:700; } .activity-exit { color:#b12d4b; font-weight:700; }
+    .calc-grid { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:12px; margin-top:14px; }
+    .calc-grid label { display:block; color:var(--muted); font-size:13px; }
+    .calc-grid input,.calc-grid select { display:block; width:100%; margin-top:5px; }
+    .calc-result { margin-top:14px; padding:13px; border:1px solid var(--line); border-radius:10px; background:#fffdf5; }
+    .calc-result-grid { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); gap:9px 16px; }
+    .calc-result strong { overflow-wrap:anywhere; }
+    @media(max-width:650px) { .calc-grid,.calc-result-grid { grid-template-columns:1fr; } }
     @media(max-width:760px) { .strike-selection-row { grid-template-columns:45px repeat(2,minmax(0,1fr)); } .strike-selection-row button { grid-column:2/-1; } }
     @media(max-width:650px) { .grid { grid-template-columns:1fr; } .wide,.connection-card { grid-column:auto; } .connection-grid { grid-template-columns:1fr; } .trade-summary-grid { grid-template-columns:1fr; } .trade-right { grid-template-columns:repeat(2,minmax(0,1fr)); } .topbar { align-items:flex-start; flex-direction:column; } .api-badge { text-align:left; } }
   </style>
@@ -199,6 +206,19 @@ PAGE = r'''<!doctype html>
       <div class="label">Recent trade activity</div>
       <p class="note">Recent trades from this dashboard strategy.</p>
       <div id="tradeActivity" class="activity-table-wrap">Loading trade historyÃ¢â‚¬Â¦</div>
+    </section>
+    <section class="card wide">
+      <div class="label">Naked Sell Hedge calculator</div>
+      <p class="note">Preview the legs and stop levels from the saved strategy rules. This calculator does not place orders.</p>
+      <div class="calc-grid">
+        <label for="calcAsset">Segment<select id="calcAsset"><option value="ETH">Ethereum (ETH)</option><option value="BTC">Bitcoin (BTC)</option></select></label>
+        <label for="calcOption">Option to sell<select id="calcOption"><option value="call">Call</option><option value="put">Put</option></select></label>
+        <label for="calcStrike">Strike (USD)<input id="calcStrike" type="number" min="0" step="any" placeholder="Example: 1700"></label>
+        <label for="calcLots">Lots<input id="calcLots" type="number" min="1" step="1" value="1"></label>
+        <label for="calcPremium">Premium received per option (USD)<input id="calcPremium" type="number" min="0" step="any" placeholder="Optional"></label>
+      </div>
+      <button type="button" onclick="calculateHedge()" style="margin-top:12px">Calculate hedge</button>
+      <div id="calcResult" class="calc-result" aria-live="polite"><span class="note">Enter a strike and expiries, then calculate.</span></div>
     </section>
   </div>
 </main>
@@ -580,6 +600,57 @@ $('selectAllSegments').addEventListener('change', () => {
 });
 $("lotsPerSegment").addEventListener('input', () => { lotSizeDirty = true; updateLotSummary(); });
 $('sale-expiry').addEventListener('change', changeSaleExpiry);
+async function calculateHedge() {
+  const asset = $('calcAsset').value;
+  const option = $('calcOption').value;
+  const strike = Number($('calcStrike').value);
+  const lots = Number($('calcLots').value);
+  const premiumRaw = $('calcPremium').value;
+  const result = $('calcResult');
+  if (!Number.isFinite(strike) || strike <= 0 || !Number.isInteger(lots) || lots < 1) {
+    result.innerHTML = '<span class="error">Enter a valid strike and a whole number of lots.</span>';
+    return;
+  }
+  result.innerHTML = '<span class="note">Loading nearest available expiry pair from Delta…</span>';
+  let saleExpiry, hedgeExpiry;
+  try {
+    const response = await fetch(`/api/otm-strikes?asset=${encodeURIComponent(asset)}&sale_expiry=AUTO`, {cache:'no-store'});
+    const expiryData = await response.json();
+    if (!response.ok) throw new Error(expiryData.error || 'Could not load the nearest expiry pair from Delta.');
+    saleExpiry = expiryData.sale_expiry;
+    hedgeExpiry = expiryData.hedge_expiry;
+    if (!saleExpiry || !hedgeExpiry) throw new Error('Delta did not return both the nearest sale expiry and the following hedge expiry.');
+  } catch (error) {
+    result.innerHTML = `<span class="error">${escapeHtml(error.message || 'Could not load expiries from Delta.')}</span>`;
+    return;
+  }
+  const futureSide = option === 'call' ? 'BUY futures' : 'SELL futures';
+  const hedgeType = option === 'call' ? 'BUY put' : 'BUY call';
+  const distance = asset === 'ETH' ? 7 : 50;
+  const gap = asset === 'ETH' ? 1 : 10;
+  const limit = option === 'call' ? strike - distance : strike + distance;
+  const trigger = option === 'call' ? limit - gap : limit + gap;
+  if (trigger <= 0 || limit <= 0) {
+    result.innerHTML = '<span class="error">The entered strike is too low for these strategy stop offsets.</span>';
+    return;
+  }
+  let targetLine = 'Enter the sale premium to calculate the 80% decay buyback price.';
+  if (premiumRaw !== '') {
+    const premium = Number(premiumRaw);
+    if (!Number.isFinite(premium) || premium <= 0) {
+      result.innerHTML = '<span class="error">Premium must be greater than zero, or left blank.</span>';
+      return;
+    }
+    targetLine = `80% decay buyback price: $${(premium * 0.2).toFixed(2)} per option`;
+  }
+  const fmt = value => Number.isInteger(value) ? value.toFixed(0) : value.toFixed(2);
+  result.innerHTML = `<div class="calc-result-grid">
+    <div><span class="label">Option entry</span><br><strong>SELL ${option.toUpperCase()} · ${escapeHtml(asset)} ${fmt(strike)} · nearest expiry ${escapeHtml(saleExpiry)} · ${lots} lot(s)</strong></div>
+    <div><span class="label">Futures hedge</span><br><strong>${futureSide} · stop trigger $${fmt(trigger)} · limit $${fmt(limit)}</strong></div>
+    <div><span class="label">Option hedge after confirmed futures fill</span><br><strong>${hedgeType} · ${escapeHtml(asset)} ${fmt(strike)} · next expiry ${escapeHtml(hedgeExpiry)} · match filled futures lots</strong></div>
+    <div><span class="label">Premium target</span><br><strong>${escapeHtml(targetLine)}</strong></div>
+  </div><p class="note">The live bot only buys the option hedge after Delta confirms a futures fill. If the 80% decay target is reached first, it cancels the unfilled futures stop and buys back the sold option. Futures trigger/limit offsets follow the selected asset's saved strategy rules.</p>`;
+}
 refresh(); loadSavedStrikeSelections(); setInterval(refresh, 2000);
 </script>
 </body></html>'''
@@ -1189,6 +1260,7 @@ def live_otm_strikes(asset: str, selected_sale_expiry: str | None = None,
         "spot": spot,
         "sale_expiries": sale_expiries,
         "sale_expiry": sale_date.isoformat(),
+        "hedge_expiry": hedge_date.isoformat(),
         "puts": sorted(puts),
         "calls": sorted(calls),
     }
